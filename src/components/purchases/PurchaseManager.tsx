@@ -38,6 +38,8 @@ export const PurchaseManager: React.FC = () => {
 
   const [purchaseItems, setPurchaseItems] = useState<PurchaseItem[]>([]);
   const [selectedProductId, setSelectedProductId] = useState('');
+  const [productSearchQuery, setProductSearchQuery] = useState('');
+  const [showProductDropdown, setShowProductDropdown] = useState(false);
   const [itemQty, setItemQty] = useState(1);
   const [itemUnitPrice, setItemUnitPrice] = useState(10000);
   const [discountAmount, setDiscountAmount] = useState(0);
@@ -119,6 +121,23 @@ export const PurchaseManager: React.FC = () => {
     (p) => p.businessId === currentBusiness.id
   );
 
+  const filteredAvailableProducts = availableProducts.filter((p) => {
+    const q = productSearchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      p.name.toLowerCase().includes(q) ||
+      (p.sku && p.sku.toLowerCase().includes(q)) ||
+      (p.barcode && p.barcode.toLowerCase().includes(q))
+    );
+  });
+
+  const handleSelectProduct = (p: (typeof availableProducts)[number]) => {
+    setSelectedProductId(p.id);
+    setProductSearchQuery(`${p.name} (${p.sku})`);
+    setItemUnitPrice(p.purchasePrice);
+    setShowProductDropdown(false);
+  };
+
   const handleAddItem = () => {
     const prd = availableProducts.find((p) => p.id === selectedProductId);
     if (!prd || itemQty <= 0) return;
@@ -134,6 +153,9 @@ export const PurchaseManager: React.FC = () => {
       },
     ]);
 
+    setSelectedProductId('');
+    setProductSearchQuery('');
+    setShowProductDropdown(false);
     setItemQty(1);
   };
 
@@ -173,6 +195,9 @@ export const PurchaseManager: React.FC = () => {
 
     setShowAddModal(false);
     setPurchaseItems([]);
+    setSelectedProductId('');
+    setProductSearchQuery('');
+    setShowProductDropdown(false);
   };
 
   const filteredPurchases = state.purchases.filter((p) => {
@@ -404,23 +429,77 @@ export const PurchaseManager: React.FC = () => {
               <div className="p-3 bg-slate-800/80 rounded-xl border border-slate-700 space-y-2">
                 <div className="font-bold text-white text-xs">Ajouter des Articles à l'Achat</div>
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-                  <div className="sm:col-span-2">
-                    <select
-                      value={selectedProductId}
+                  <div className="sm:col-span-2 relative">
+                    <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={productSearchQuery}
+                      onFocus={() => setShowProductDropdown(true)}
+                      onBlur={() => setTimeout(() => setShowProductDropdown(false), 150)}
                       onChange={(e) => {
-                        setSelectedProductId(e.target.value);
-                        const p = availableProducts.find((prd) => prd.id === e.target.value);
-                        if (p) setItemUnitPrice(p.purchasePrice);
+                        setProductSearchQuery(e.target.value);
+                        setSelectedProductId('');
+                        setShowProductDropdown(true);
                       }}
-                      className="w-full bg-slate-900 border border-slate-700 text-white rounded p-1.5"
-                    >
-                      <option value="">-- Sélectionner un produit --</option>
-                      {availableProducts.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} ({p.sku})
-                        </option>
-                      ))}
-                    </select>
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          setShowProductDropdown(false);
+                        } else if (e.key === 'Enter' && showProductDropdown && filteredAvailableProducts.length > 0 && !selectedProductId) {
+                          e.preventDefault();
+                          handleSelectProduct(filteredAvailableProducts[0]);
+                        }
+                      }}
+                      placeholder="Rechercher un produit (nom, SKU, code-barres)..."
+                      aria-label="Rechercher un produit"
+                      className="w-full bg-slate-900 border border-slate-700 text-white rounded pl-8 pr-7 py-1.5 text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    />
+                    {productSearchQuery && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setProductSearchQuery('');
+                          setSelectedProductId('');
+                          setShowProductDropdown(true);
+                        }}
+                        aria-label="Effacer la recherche"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+
+                    {showProductDropdown && (
+                      <div className="absolute left-0 right-0 top-full mt-1 bg-slate-900 border border-slate-700 rounded-lg shadow-2xl max-h-48 overflow-y-auto z-50 divide-y divide-slate-800">
+                        {filteredAvailableProducts.length === 0 ? (
+                          <div className="px-3 py-2 text-[11px] text-slate-400">
+                            Aucun produit trouvé.
+                          </div>
+                        ) : (
+                          filteredAvailableProducts.map((p) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                handleSelectProduct(p);
+                              }}
+                              className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between gap-2 hover:bg-slate-800 transition-colors ${
+                                selectedProductId === p.id ? 'bg-blue-600/20 text-blue-300' : 'text-slate-200'
+                              }`}
+                            >
+                              <span className="truncate font-semibold">
+                                {p.name}{' '}
+                                <span className="text-slate-400 font-normal">({p.sku})</span>
+                              </span>
+                              <span className="text-[11px] text-emerald-400 font-bold shrink-0">
+                                {p.purchasePrice.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
+                              </span>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div>
