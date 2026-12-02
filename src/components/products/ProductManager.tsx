@@ -443,9 +443,9 @@ export const ProductManager: React.FC = () => {
       if (searchQuery) {
         const q = searchQuery.toLowerCase();
         return (
-          p.name.toLowerCase().includes(q) ||
-          p.sku.toLowerCase().includes(q) ||
-          (p.barcode && p.barcode.toLowerCase().includes(q))
+          String(p.name || '').toLowerCase().includes(q) ||
+          String(p.sku || '').toLowerCase().includes(q) ||
+          (p.barcode && String(p.barcode).toLowerCase().includes(q))
         );
       }
       return true;
@@ -3556,6 +3556,14 @@ export const ProductManager: React.FC = () => {
       <ProductImportModal
         isOpen={showImportModal}
         onClose={() => setShowImportModal(false)}
+        onSuccess={() => {
+          setSearchQuery('');
+          setSelectedCategory('all');
+          setSelectedSubCategory('all');
+          setStockFilterMode('all');
+          setBulkActionToast('Catalogue produit importé et mis à jour avec succès.');
+          setTimeout(() => setBulkActionToast(null), 4000);
+        }}
       />
 
       {/* PRODUCT EXPORT MODAL (CSV & XLS/XLSX) */}

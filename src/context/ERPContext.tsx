@@ -1402,7 +1402,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const bulkImportProducts: ERPContextType['bulkImportProducts'] = (items, options) => {
     const prev = stateRef.current;
-    const bizId = prev.currentBusinessId;
+    const bizId =
+      (prev.businesses && prev.businesses.find((b) => b && b.id === prev.currentBusinessId))?.id ||
+      prev.businesses?.[0]?.id ||
+      prev.currentBusinessId ||
+      'biz-1';
     const bizLocations = prev.locations.filter((l) => l.businessId === bizId);
     const hasExplicitTarget =
       options.targetLocationId &&
@@ -1438,7 +1442,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       const trimmed = catName.trim();
       const existing = currentCategories.find(
-        (c) => c.businessId === bizId && c.name.toLowerCase() === trimmed.toLowerCase()
+        (c) => c.businessId === bizId && String(c.name || '').trim().toLowerCase() === trimmed.toLowerCase()
       );
       if (existing) return existing.id;
 
@@ -1457,7 +1461,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!brandName || !brandName.trim() || brandName.trim() === '-') return undefined;
       const trimmed = brandName.trim();
       const existing = currentBrands.find(
-        (b) => b.businessId === bizId && b.name.toLowerCase() === trimmed.toLowerCase()
+        (b) => b.businessId === bizId && String(b.name || '').trim().toLowerCase() === trimmed.toLowerCase()
       );
       if (existing) return existing.id;
 
@@ -1481,8 +1485,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const existing = currentUnits.find(
         (u) =>
           u.businessId === bizId &&
-          (u.shortName.toLowerCase() === trimmed.toLowerCase() ||
-            u.name.toLowerCase() === trimmed.toLowerCase())
+          (String(u.shortName || '').trim().toLowerCase() === trimmed.toLowerCase() ||
+            String(u.name || '').trim().toLowerCase() === trimmed.toLowerCase())
       );
       if (existing) return existing.id;
 
@@ -1499,8 +1503,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     items.forEach((item, index) => {
-      let sku = (item.sku || '').trim();
-      const barcode = (item.barcode || '').trim();
+      let sku = String(item.sku || '').trim();
+      const barcode = String(item.barcode || '').trim();
       const lowerSku = sku.toLowerCase();
 
       // Match existing product by direct SKU, variation SKU, or barcode
@@ -1509,7 +1513,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (lowerSku) {
         existingProdIndex = currentProducts.findIndex(
-          (p) => p.businessId === bizId && p.sku.toLowerCase() === lowerSku
+          (p) => p.businessId === bizId && String(p.sku || '').trim().toLowerCase() === lowerSku
         );
         if (existingProdIndex === -1) {
           for (let i = 0; i < currentProducts.length; i++) {
@@ -1518,7 +1522,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               continue;
             }
             const vIdx = p.variations.findIndex(
-              (v) => `${p.sku}${v.skuSuffix || ''}`.toLowerCase() === lowerSku
+              (v) => `${String(p.sku || '').trim()}${v?.skuSuffix || ''}`.toLowerCase() === lowerSku
             );
             if (vIdx >= 0) {
               existingProdIndex = i;
@@ -1531,13 +1535,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (existingProdIndex === -1 && barcode) {
         existingProdIndex = currentProducts.findIndex(
-          (p) => p.businessId === bizId && (p.barcode || '').toLowerCase() === barcode.toLowerCase()
+          (p) =>
+            p.businessId === bizId &&
+            String(p.barcode || '').trim().toLowerCase() === barcode.toLowerCase()
         );
       }
 
       const resolvedName =
-        (item.name || '').trim() ||
-        (existingProdIndex >= 0 ? currentProducts[existingProdIndex].name : '');
+        String(item.name || '').trim() ||
+        (existingProdIndex >= 0 ? String(currentProducts[existingProdIndex].name || '') : '');
       if (!resolvedName) {
         skipped++;
         return;
@@ -1597,6 +1603,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             totalUnitsImported += incomingQty;
           }
 
+          const cleanedDesc = String(item.description || '').trim();
           currentProducts[existingProdIndex] = {
             ...existing,
             name: resolvedName,
@@ -1610,6 +1617,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             taxRate: item.taxRate !== undefined ? item.taxRate : existing.taxRate,
             alertQuantity: item.alertQuantity > 0 ? item.alertQuantity : existing.alertQuantity,
             locationStock: updatedStockMap,
+            ...(cleanedDesc || existing.description ? { description: cleanedDesc || existing.description } : {}),
             ...(nextVariations ? { variations: nextVariations } : {}),
           };
           updated++;
@@ -1620,7 +1628,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           let uniqueSku = `${sku}-${Math.floor(100 + Math.random() * 900)}`;
           while (
             currentProducts.some(
-              (p) => p.businessId === bizId && p.sku.toLowerCase() === uniqueSku.toLowerCase()
+              (p) =>
+                p.businessId === bizId &&
+                String(p.sku || '').trim().toLowerCase() === uniqueSku.toLowerCase()
             )
           ) {
             uniqueSku = `${sku}-${Math.floor(100 + Math.random() * 900)}`;
@@ -1631,6 +1641,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const initialQty = shouldApplyStock ? incomingQty : 0;
       totalUnitsImported += initialQty;
+      const cleanedDesc = String(item.description || '').trim();
 
       const newProduct: Product = {
         id: `prd-${baseTs}-${index}-${Math.floor(Math.random() * 1000)}`,
@@ -1651,6 +1662,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         locationStock: {
           [targetLocId]: initialQty,
         },
+        ...(cleanedDesc ? { description: cleanedDesc } : {}),
       };
 
       currentProducts.push(newProduct);

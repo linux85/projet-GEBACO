@@ -147,6 +147,28 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
 
   if (!isOpen) return null;
 
+  const decodeCsvFileText = async (file: File): Promise<string> => {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+
+    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+      return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+    }
+    if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+      return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+    }
+
+    const hasUtf8Bom =
+      bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+    const payload = hasUtf8Bom ? bytes.subarray(3) : bytes;
+
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(payload);
+    } catch {
+      return new TextDecoder('windows-1252').decode(payload);
+    }
+  };
+
   // Handle file selection
   const handleFileChange = async (file: File) => {
     if (!file) return;
@@ -155,16 +177,32 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
     setIsProcessingFile(true);
 
     try {
-      const fileName = file.name.toLowerCase();
+      const fileName = file.name.trim().toLowerCase();
+      const mime = (file.type || '').toLowerCase();
+      const isCsvLike =
+        fileName.endsWith('.csv') ||
+        fileName.endsWith('.tsv') ||
+        fileName.endsWith('.txt') ||
+        mime.includes('csv') ||
+        mime.includes('tab-separated-values');
+      const isExcelLike =
+        fileName.endsWith('.xlsx') ||
+        fileName.endsWith('.xls') ||
+        fileName.endsWith('.xlsm') ||
+        fileName.endsWith('.xlsb') ||
+        fileName.endsWith('.ods') ||
+        mime.includes('spreadsheet') ||
+        mime.includes('ms-excel');
+
       let parsedHeaders: string[] = [];
       let parsedDataRows: Record<string, any>[] = [];
 
-      if (fileName.endsWith('.csv') || fileName.endsWith('.txt')) {
-        const text = await file.text();
+      if (isCsvLike) {
+        const text = await decodeCsvFileText(file);
         const res = parseCSVRaw(text);
         parsedHeaders = res.headers;
         parsedDataRows = res.rows;
-      } else if (fileName.endsWith('.xlsx') || fileName.endsWith('.xls')) {
+      } else if (isExcelLike) {
         const buffer = await file.arrayBuffer();
         const res = parseExcelRaw(buffer);
         parsedHeaders = res.headers;
@@ -176,7 +214,9 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
       }
 
       if (parsedHeaders.length === 0 || parsedDataRows.length === 0) {
-        setErrorBanner('Le fichier sélectionné est vide ou ses colonnes ne sont pas lisibles.');
+        setErrorBanner(
+          'Aucune donnée exploitable trouvée. Vérifiez que la première feuille contient des en-têtes et au moins une ligne de produit.'
+        );
         setIsProcessingFile(false);
         return;
       }
@@ -191,7 +231,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
       setCurrentStep('mapping');
     } catch (err: any) {
       console.error('Erreur de lecture du fichier:', err);
-      setErrorBanner(`Erreur lors de la lecture du fichier : ${err.message || 'Format invalide'}`);
+      setErrorBanner(`Erreur lors de la lecture du fichier : ${err?.message || 'Format invalide'}`);
     } finally {
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
@@ -218,17 +258,26 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
       return;
     }
 
-    const businessProducts = state.products.filter((p) => p.businessId === currentBusiness.id);
-    const validated = processAndValidateRows(
-      rawRows,
-      fieldMapping,
-      businessProducts,
-      currentBusiness.defaultProfitMargin || 25,
-      18
-    );
+    try {
+      const businessProducts = state.products.filter((p) => p.businessId === currentBusiness.id);
+      const validated = processAndValidateRows(
+        rawRows,
+        fieldMapping,
+        businessProducts,
+        currentBusiness.defaultProfitMargin || 25,
+        18
+      );
 
-    setParsedRows(validated);
-    setCurrentStep('preview');
+      setParsedRows(validated);
+      setPreviewFilter('all');
+      setPreviewSearch('');
+      setCurrentStep('preview');
+    } catch (err: any) {
+      console.error('Erreur de validation des lignes:', err);
+      setErrorBanner(
+        `Erreur lors de l'analyse des lignes : ${err?.message || 'Vérifiez la correspondance des colonnes.'}`
+      );
+    }
   };
 
   // Execute Import
@@ -286,9 +335,9 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
     if (previewSearch) {
       const q = previewSearch.toLowerCase();
       return (
-        row.mapped.name.toLowerCase().includes(q) ||
-        row.mapped.sku.toLowerCase().includes(q) ||
-        row.mapped.categoryName.toLowerCase().includes(q)
+        String(row.mapped.name || '').toLowerCase().includes(q) ||
+        String(row.mapped.sku || '').toLowerCase().includes(q) ||
+        String(row.mapped.categoryName || '').toLowerCase().includes(q)
       );
     }
     return true;
@@ -341,8 +390,8 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
         </div>
 
         {/* STEP PROGRESS BAR */}
-        <div className="bg-slate-950/40 border-b border-slate-800 px-6 py-3">
-          <div className="flex items-center justify-between max-w-2xl mx-auto text-xs">
+        <div className="bg-slate-950/40 border-b border-slate-800 px-4 sm:px-6 py-3">
+          <div className="flex items-center justify-between gap-2 max-w-2xl mx-auto text-xs">
             <div
               className={`flex items-center space-x-2 ${
                 currentStep === 'upload'
@@ -351,7 +400,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
               }`}
             >
               <div
-                className={`w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold ${
+                className={`w-6 h-6 shrink-0 rounded-full flex items-center justify-center text-[11px] font-bold ${
                   currentStep === 'upload'
                     ? 'bg-blue-600 text-white'
                     : selectedFile
@@ -361,10 +410,10 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
               >
                 1
               </div>
-              <span>Fichier & Modèle</span>
+              <span className="hidden sm:inline">Fichier &amp; Modèle</span>
             </div>
 
-            <div className="w-12 h-0.5 bg-slate-800" />
+            <div className="flex-1 max-w-12 h-0.5 bg-slate-800" />
 
             <div
               className={`flex items-center space-x-2 ${
@@ -374,7 +423,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
               }`}
             >
               <div
-                className={`w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold ${
+                className={`w-6 h-6 shrink-0 rounded-full flex items-center justify-center text-[11px] font-bold ${
                   currentStep === 'mapping'
                     ? 'bg-blue-600 text-white'
                     : ['preview', 'result'].includes(currentStep)
@@ -384,10 +433,10 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
               >
                 2
               </div>
-              <span>Correspondance Colonnes</span>
+              <span className="hidden sm:inline">Correspondance Colonnes</span>
             </div>
 
-            <div className="w-12 h-0.5 bg-slate-800" />
+            <div className="flex-1 max-w-12 h-0.5 bg-slate-800" />
 
             <div
               className={`flex items-center space-x-2 ${
@@ -397,7 +446,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
               }`}
             >
               <div
-                className={`w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold ${
+                className={`w-6 h-6 shrink-0 rounded-full flex items-center justify-center text-[11px] font-bold ${
                   currentStep === 'preview'
                     ? 'bg-blue-600 text-white'
                     : currentStep === 'result'
@@ -407,10 +456,10 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
               >
                 3
               </div>
-              <span>Validation & Aperçu</span>
+              <span className="hidden sm:inline">Validation &amp; Aperçu</span>
             </div>
 
-            <div className="w-12 h-0.5 bg-slate-800" />
+            <div className="flex-1 max-w-12 h-0.5 bg-slate-800" />
 
             <div
               className={`flex items-center space-x-2 ${
@@ -420,7 +469,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
               }`}
             >
               <div
-                className={`w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold ${
+                className={`w-6 h-6 shrink-0 rounded-full flex items-center justify-center text-[11px] font-bold ${
                   currentStep === 'result'
                     ? 'bg-emerald-600 text-white'
                     : 'bg-slate-800 text-slate-500'
@@ -428,7 +477,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
               >
                 4
               </div>
-              <span>Résultat</span>
+              <span className="hidden sm:inline">Résultat</span>
             </div>
           </div>
         </div>
@@ -486,19 +535,29 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
 
               {/* Upload Drop Zone */}
               <div
+                role="button"
+                tabIndex={0}
+                aria-label="Sélectionner ou déposer un fichier CSV ou Excel à importer"
                 onDragOver={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
                 }}
                 onDrop={handleDrop}
                 onClick={() => fileInputRef.current?.click()}
-                className="border-2 border-dashed border-slate-700 hover:border-blue-500/80 bg-slate-950/50 hover:bg-slate-900/60 transition-all rounded-2xl p-10 flex flex-col items-center justify-center text-center cursor-pointer group"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                className="border-2 border-dashed border-slate-700 hover:border-blue-500/80 bg-slate-950/50 hover:bg-slate-900/60 transition-all rounded-2xl p-6 sm:p-10 flex flex-col items-center justify-center text-center cursor-pointer group focus:outline-none focus:ring-2 focus:ring-blue-500"
               >
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".csv, .xlsx, .xls, text/csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.ms-excel"
+                  accept=".csv,.tsv,.txt,.xlsx,.xls,.xlsm,.xlsb,.ods,text/csv,application/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
                   className="hidden"
+                  onClick={(e) => e.stopPropagation()}
                   onChange={(e) => {
                     if (e.target.files && e.target.files[0]) {
                       handleFileChange(e.target.files[0]);
@@ -515,7 +574,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
                   <span className="text-blue-400 group-hover:underline">parcourez vos dossiers</span>
                 </h4>
                 <p className="text-xs text-slate-400 max-w-md">
-                  Formats acceptés : <strong>.xlsx, .xls, .csv</strong> (encodage UTF-8 recommandé, délimiteurs virgule ou point-virgule).
+                  Formats acceptés : <strong>.xlsx, .xls, .csv</strong> (UTF-8 ou Excel Windows, délimiteurs virgule ou point-virgule).
                 </p>
 
                 {isProcessingFile && (
@@ -576,11 +635,15 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
                     onChange={(e) => setTargetLocationId(e.target.value)}
                     className="w-full bg-slate-800 border border-slate-700 text-white rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                   >
-                    {businessLocations.map((loc) => (
-                      <option key={loc.id} value={loc.id}>
-                        {loc.name} ({loc.city || 'Principal'})
-                      </option>
-                    ))}
+                    {businessLocations.length > 0 ? (
+                      businessLocations.map((loc) => (
+                        <option key={loc.id} value={loc.id}>
+                          {loc.name} ({loc.city || 'Principal'})
+                        </option>
+                      ))
+                    ) : (
+                      <option value="loc-1">Emplacement Principal (Défaut)</option>
+                    )}
                   </select>
                   <p className="text-[10px] text-slate-400 mt-1">
                     Les quantités de la colonne stock seront affectées à cet emplacement.
@@ -827,7 +890,27 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
                       onChange={(e) => setFieldMapping({ ...fieldMapping, sellingPrice: e.target.value })}
                       className="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-2.5 py-1.5 text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     >
-                      <option value="">-- Calculer via Marge & TVA --</option>
+                      <option value="">-- Calculer via Marge &amp; TVA --</option>
+                      {fileHeaders.map((h) => (
+                        <option key={h} value={h}>
+                          {h}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Field: Taux TVA % */}
+                  <div className="p-3 bg-slate-900/90 rounded-xl border border-slate-800 flex flex-col justify-between space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-200">Taux TVA (%)</span>
+                      <span className="text-[10px] text-slate-400">Défaut: 18%</span>
+                    </div>
+                    <select
+                      value={fieldMapping.taxRate}
+                      onChange={(e) => setFieldMapping({ ...fieldMapping, taxRate: e.target.value })}
+                      className="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-2.5 py-1.5 text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    >
+                      <option value="">-- Défaut (18%) --</option>
                       {fileHeaders.map((h) => (
                         <option key={h} value={h}>
                           {h}
@@ -1173,12 +1256,13 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
         </div>
 
         {/* MODAL FOOTER BUTTONS */}
-        <div className="px-6 py-4 border-t border-slate-800 bg-slate-950/60 flex items-center justify-between">
+        <div className="px-4 sm:px-6 py-4 border-t border-slate-800 bg-slate-950/60 flex flex-wrap items-center justify-between gap-2">
           <div>
             {currentStep === 'mapping' && (
               <button
+                type="button"
                 onClick={() => setCurrentStep('upload')}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold flex items-center space-x-2 transition-colors"
+                className="px-4 min-h-[44px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold flex items-center space-x-2 transition-colors"
               >
                 <ArrowLeft className="w-4 h-4" />
                 <span>Changer de Fichier</span>
@@ -1187,8 +1271,9 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
 
             {currentStep === 'preview' && (
               <button
+                type="button"
                 onClick={() => setCurrentStep('mapping')}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold flex items-center space-x-2 transition-colors"
+                className="px-4 min-h-[44px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold flex items-center space-x-2 transition-colors"
               >
                 <ArrowLeft className="w-4 h-4" />
                 <span>Modifier le Mappage</span>
@@ -1196,31 +1281,34 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
             )}
           </div>
 
-          <div className="flex items-center space-x-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3 ml-auto">
             {currentStep !== 'result' ? (
               <>
                 <button
+                  type="button"
                   onClick={onClose}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl text-xs font-bold transition-colors"
+                  className="px-4 min-h-[44px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl text-xs font-bold transition-colors"
                 >
                   Annuler
                 </button>
 
                 {currentStep === 'mapping' && (
                   <button
+                    type="button"
                     onClick={handleProceedToPreview}
-                    className="px-5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold flex items-center space-x-2 shadow-lg shadow-blue-900/30 transition-all"
+                    className="px-5 min-h-[44px] sm:min-h-[38px] bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold flex items-center space-x-2 shadow-lg shadow-blue-900/30 transition-all"
                   >
-                    <span>Valider & Prévisualiser</span>
+                    <span>Valider &amp; Prévisualiser</span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                 )}
 
                 {currentStep === 'preview' && (
                   <button
+                    type="button"
                     onClick={handleExecuteImport}
                     disabled={isImporting || validCount === 0}
-                    className={`px-5 py-2 rounded-xl text-xs font-bold flex items-center space-x-2 shadow-lg transition-all ${
+                    className={`px-5 min-h-[44px] sm:min-h-[38px] rounded-xl text-xs font-bold flex items-center space-x-2 shadow-lg transition-all ${
                       isImporting || validCount === 0
                         ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
                         : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-950/40'
@@ -1245,13 +1333,14 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
                 <button
                   type="button"
                   onClick={resetAll}
-                  className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold transition-colors"
+                  className="px-4 min-h-[44px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold transition-colors"
                 >
                   Importer un autre fichier
                 </button>
                 <button
+                  type="button"
                   onClick={onClose}
-                  className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center space-x-2 shadow-lg shadow-emerald-950/40 transition-all"
+                  className="px-6 min-h-[44px] sm:min-h-[38px] bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center space-x-2 shadow-lg shadow-emerald-950/40 transition-all"
                 >
                   <span>Accéder au Catalogue Produit</span>
                   <ArrowRight className="w-4 h-4" />

@@ -45,16 +45,91 @@ export interface ParsedImportRow {
 
 // Field aliases for smart auto-detection
 const FIELD_ALIASES: Record<keyof ImportFieldMapping, string[]> = {
-  name: ['nom', 'nom du produit', 'nom produit', 'libelle', 'libellé', 'designation', 'désignation', 'product', 'product name', 'article', 'description article', 'title', 'intitule', 'intitulé'],
-  sku: ['sku', 'sku reference', 'sku / reference', 'code', 'code article', 'code produit', 'reference', 'référence', 'ref', 'code_article', 'item_code', 'item code'],
+  name: [
+    'nom',
+    'nom du produit',
+    'nom produit',
+    'nom article',
+    'libelle',
+    'libellé',
+    'designation',
+    'désignation',
+    'designation produit',
+    'désignation produit',
+    'designation article',
+    'product',
+    'product name',
+    'produit',
+    'article',
+    'description article',
+    'title',
+    'intitule',
+    'intitulé',
+  ],
+  sku: [
+    'sku',
+    'sku reference',
+    'sku / reference',
+    'code',
+    'code article',
+    'code produit',
+    'reference',
+    'référence',
+    'ref',
+    'ref article',
+    'ref produit',
+    'code_article',
+    'item_code',
+    'item code',
+  ],
   barcode: ['barcode', 'code-barres', 'code barres', 'code_barre', 'code barre', 'ean', 'ean13', 'ean-13', 'upc', 'gtin'],
   category: ['categorie', 'catégorie', 'category', 'famille', 'rayon', 'classification'],
   brand: ['marque', 'brand', 'fabricant', 'constructeur', 'maker'],
   unit: ['unite', 'unité', 'unit', 'mesure', 'uom', 'unite de mesure', 'unite_mesure', 'conditionnement'],
-  purchasePrice: ['prix achat', 'prix d\'achat', 'prix d achat', 'prix_achat', 'cout', 'coût', 'cost', 'cost price', 'achat ht', 'prix achat ht', 'pa ht', 'prix revient'],
+  sellingPrice: [
+    'prix vente',
+    'prix de vente',
+    'prix_vente',
+    'prix vente ttc',
+    'prix de vente ttc',
+    'prix vente ht',
+    'prix de vente ht',
+    'prix public',
+    'price',
+    'selling price',
+    'prix ttc',
+    'pv ttc',
+    'pvttc',
+    'tarif vente',
+    'tarif ttc',
+    'tarif',
+    'pv',
+    'prix unitaire',
+    'prix',
+  ],
+  purchasePrice: [
+    'prix achat',
+    "prix d'achat",
+    'prix d achat',
+    'prix_achat',
+    'cout',
+    'coût',
+    'cost',
+    'cost price',
+    'achat ht',
+    'prix achat ht',
+    "prix d'achat ht",
+    'prix d achat ht',
+    'pa ht',
+    'pa',
+    'pu achat',
+    'cout achat',
+    'coût achat',
+    'prix fournisseur',
+    'prix revient',
+  ],
   profitMargin: ['marge', 'marge %', 'marge beneficiaire', 'marge bénéficiaire', 'profit margin', 'margin', 'taux marge', 'marge pct'],
-  sellingPrice: ['prix vente', 'prix de vente', 'prix_vente', 'prix public', 'price', 'selling price', 'prix ttc', 'prix de vente ttc', 'pv ttc', 'tarif', 'pv'],
-  taxRate: ['tva', 'taux tva', 'tax', 'tax rate', 'tva %', 'taxe', 'taux de tva', 'vat'],
+  taxRate: ['tva', 'taux tva', 'tax', 'tax rate', 'tva %', 'taux tva %', 'taxe', 'taux de tva', 'vat'],
   stockQuantity: [
     'stock actuel',
     'stock initial',
@@ -66,6 +141,8 @@ const FIELD_ALIASES: Record<keyof ImportFieldMapping, string[]> = {
     'quantite en stock',
     'quantité stock',
     'quantité en stock',
+    'quantite disponible',
+    'quantité disponible',
     'qte stock',
     'qté stock',
     'stock_actuel',
@@ -88,7 +165,7 @@ const FIELD_ALIASES: Record<keyof ImportFieldMapping, string[]> = {
  * Normalizes text for matching header column names
  */
 export function normalizeHeaderKey(key: string): string {
-  return key
+  return String(key ?? '')
     .toLowerCase()
     .trim()
     .normalize('NFD')
@@ -100,7 +177,7 @@ export function normalizeHeaderKey(key: string): string {
 
 function normalizeHeaderWithoutUnitSuffix(key: string): string {
   // Strip parenthetical currency / unit hints e.g. "Prix Achat HT (FCFA)" -> "Prix Achat HT"
-  return normalizeHeaderKey(key.replace(/\([^)]*\)/g, ' '));
+  return normalizeHeaderKey(String(key ?? '').replace(/\([^)]*\)/g, ' '));
 }
 
 function isExcludedPartialHeader(field: keyof ImportFieldMapping, normalizedHeader: string): boolean {
@@ -177,7 +254,7 @@ export function autoDetectMapping(headers: string[]): ImportFieldMapping {
 
       const found = normalizedHeaders.find((h) => {
         if (usedHeaders.has(h.original)) return false;
-        if (h.withoutUnit.length < 2) return false;
+        if (h.withoutUnit.length < 3) return false;
         if (isExcludedPartialHeader(field, h.withoutUnit)) return false;
         return h.withoutUnit.includes(normAlias) || normAlias.includes(h.withoutUnit);
       });
@@ -198,7 +275,7 @@ function buildUniqueHeadersWithIndices(rawHeaders: string[]): { header: string; 
   const counts = new Map<string, number>();
 
   rawHeaders.forEach((raw, colIndex) => {
-    const trimmed = raw.trim();
+    const trimmed = String(raw ?? '').trim();
     if (!trimmed) return;
     const seen = counts.get(trimmed) || 0;
     counts.set(trimmed, seen + 1);
@@ -209,8 +286,8 @@ function buildUniqueHeadersWithIndices(rawHeaders: string[]): { header: string; 
   return result;
 }
 
-function detectDelimiterFromSample(line: string): string {
-  const countCharOutsideQuotes = (target: string): number => {
+function detectDelimiterFromSamples(sampleLines: string[]): string {
+  const countCharOutsideQuotes = (line: string, target: string): number => {
     let count = 0;
     let inQuotes = false;
     for (let i = 0; i < line.length; i++) {
@@ -224,9 +301,15 @@ function detectDelimiterFromSample(line: string): string {
     return count;
   };
 
-  const semicolonCount = countCharOutsideQuotes(';');
-  const commaCount = countCharOutsideQuotes(',');
-  const tabCount = countCharOutsideQuotes('\t');
+  let semicolonCount = 0;
+  let commaCount = 0;
+  let tabCount = 0;
+
+  for (const line of sampleLines.slice(0, 10)) {
+    semicolonCount += countCharOutsideQuotes(line, ';');
+    commaCount += countCharOutsideQuotes(line, ',');
+    tabCount += countCharOutsideQuotes(line, '\t');
+  }
 
   if (semicolonCount >= commaCount && semicolonCount >= tabCount && semicolonCount > 0) {
     return ';';
@@ -237,8 +320,30 @@ function detectDelimiterFromSample(line: string): string {
   return ',';
 }
 
+function findLikelyHeaderRowIndex(rows: any[][]): number {
+  const firstNonEmpty = rows.findIndex(
+    (row) => Array.isArray(row) && row.some((cell) => String(cell ?? '').trim().length > 0)
+  );
+  if (firstNonEmpty === -1) return -1;
+
+  const nonEmptyCount = (row: any[]) =>
+    row.filter((cell) => String(cell ?? '').trim().length > 0).length;
+
+  // If the first non-empty row only has 1 cell (e.g., report title banner) and a multi-column header follows soon, use that
+  if (nonEmptyCount(rows[firstNonEmpty]) <= 1) {
+    const maxLookahead = Math.min(rows.length, firstNonEmpty + 6);
+    for (let idx = firstNonEmpty + 1; idx < maxLookahead; idx++) {
+      if (Array.isArray(rows[idx]) && nonEmptyCount(rows[idx]) >= 2) {
+        return idx;
+      }
+    }
+  }
+
+  return firstNonEmpty;
+}
+
 /**
- * Parse CSV raw string with multi-delimiter and quoted text support
+ * Parse CSV raw string with multi-delimiter, Excel sep= directive, title-row skip, and quoted text support
  */
 export function parseCSVRaw(csvText: string): { headers: string[]; rows: Record<string, any>[] } {
   // Strip UTF-8 BOM if present
@@ -247,10 +352,25 @@ export function parseCSVRaw(csvText: string): { headers: string[]; rows: Record<
     cleanText = cleanText.slice(1);
   }
 
-  // Detect delimiter from first non-empty line
-  const rawLines = cleanText.split(/\r\n|\n|\r/);
-  const firstNonEmptyLine = rawLines.find((l) => l.trim().length > 0) || '';
-  const delimiter = detectDelimiterFromSample(firstNonEmptyLine);
+  // Check for Excel "sep=;" / "sep=," / "sep=\t" directive on the first non-empty line
+  let explicitDelimiter: string | null = null;
+  const directiveMatch = cleanText.match(/^(?:[ \t]*\r?\n)*sep=(.|\\t)[ \t]*(?:\r?\n|$)/i);
+  if (directiveMatch) {
+    explicitDelimiter = directiveMatch[1] === '\\t' ? '\t' : directiveMatch[1];
+    cleanText = cleanText.slice(directiveMatch[0].length);
+  }
+
+  // Detect delimiter from first non-empty lines
+  const rawLines = cleanText
+    .split(/\r\n|\n|\r/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  if (rawLines.length === 0) {
+    return { headers: [], rows: [] };
+  }
+
+  const delimiter = explicitDelimiter || detectDelimiterFromSamples(rawLines);
 
   // Robust line/cell parsing with quotes
   const lines: string[][] = [];
@@ -298,15 +418,20 @@ export function parseCSVRaw(csvText: string): { headers: string[]; rows: Record<
     return { headers: [], rows: [] };
   }
 
+  const headerRowIndex = findLikelyHeaderRowIndex(lines);
+  if (headerRowIndex === -1) {
+    return { headers: [], rows: [] };
+  }
+
   // Preserve original column indices even if there are blank columns in the header row
-  const indexedHeaders = buildUniqueHeadersWithIndices(lines[0]);
+  const indexedHeaders = buildUniqueHeadersWithIndices(lines[headerRowIndex]);
   if (indexedHeaders.length === 0) {
     return { headers: [], rows: [] };
   }
   const headers = indexedHeaders.map((h) => h.header);
 
   const rows: Record<string, any>[] = [];
-  for (let r = 1; r < lines.length; r++) {
+  for (let r = headerRowIndex + 1; r < lines.length; r++) {
     const line = lines[r];
     const rowObj: Record<string, any> = {};
     let hasValue = false;
@@ -328,47 +453,47 @@ export function parseCSVRaw(csvText: string): { headers: string[]; rows: Record<
  */
 export function parseExcelRaw(data: ArrayBuffer): { headers: string[]; rows: Record<string, any>[] } {
   const workbook = XLSX.read(data, { type: 'array' });
-  const sheetName = workbook.SheetNames[0];
-  if (!sheetName) {
+  if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
     return { headers: [], rows: [] };
   }
 
-  const worksheet = workbook.Sheets[sheetName];
-  const jsonData: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+  for (const sheetName of workbook.SheetNames) {
+    const worksheet = workbook.Sheets[sheetName];
+    if (!worksheet) continue;
 
-  // Find first non-empty row to act as header row
-  const headerRowIndex = jsonData.findIndex(
-    (row) => Array.isArray(row) && row.some((cell) => String(cell ?? '').trim().length > 0)
-  );
-  if (headerRowIndex === -1) {
-    return { headers: [], rows: [] };
-  }
+    const jsonData: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+    const headerRowIndex = findLikelyHeaderRowIndex(jsonData);
+    if (headerRowIndex === -1) continue;
 
-  const rawHeaders = (jsonData[headerRowIndex] || []).map((h: any) => String(h ?? '').trim());
-  const indexedHeaders = buildUniqueHeadersWithIndices(rawHeaders);
-  if (indexedHeaders.length === 0) {
-    return { headers: [], rows: [] };
-  }
-  const headers = indexedHeaders.map((h) => h.header);
+    const rawHeaders = (jsonData[headerRowIndex] || []).map((h: any) => String(h ?? '').trim());
+    const indexedHeaders = buildUniqueHeadersWithIndices(rawHeaders);
+    if (indexedHeaders.length === 0) continue;
 
-  const rows: Record<string, any>[] = [];
-  for (let r = headerRowIndex + 1; r < jsonData.length; r++) {
-    const line = jsonData[r] || [];
-    const rowObj: Record<string, any> = {};
-    let hasValue = false;
-    for (const { header, colIndex } of indexedHeaders) {
-      const val = line[colIndex] !== undefined ? line[colIndex] : '';
-      if (val !== '' && val !== null && val !== undefined) {
-        hasValue = true;
+    const headers = indexedHeaders.map((h) => h.header);
+    const rows: Record<string, any>[] = [];
+
+    for (let r = headerRowIndex + 1; r < jsonData.length; r++) {
+      const line = jsonData[r] || [];
+      const rowObj: Record<string, any> = {};
+      let hasValue = false;
+      for (const { header, colIndex } of indexedHeaders) {
+        const val = line[colIndex] !== undefined ? line[colIndex] : '';
+        if (val !== '' && val !== null && val !== undefined) {
+          hasValue = true;
+        }
+        rowObj[header] = val;
       }
-      rowObj[header] = val;
+      if (hasValue) {
+        rows.push(rowObj);
+      }
     }
-    if (hasValue) {
-      rows.push(rowObj);
+
+    if (rows.length > 0) {
+      return { headers, rows };
     }
   }
 
-  return { headers, rows };
+  return { headers: [], rows: [] };
 }
 
 /**
@@ -420,24 +545,30 @@ function findExistingProductMatch(
   sku: string,
   barcode: string
 ): Product | undefined {
-  const normSku = sku.trim().toLowerCase();
+  const normSku = String(sku || '').trim().toLowerCase();
   if (normSku) {
-    const direct = existingProducts.find((p) => p.sku.toLowerCase() === normSku);
+    const direct = existingProducts.find(
+      (p) => String(p?.sku || '').trim().toLowerCase() === normSku
+    );
     if (direct) return direct;
 
     // Also match exported variation SKUs (${p.sku}${v.skuSuffix})
     const byVariation = existingProducts.find(
       (p) =>
-        p.type === 'variable' &&
+        p?.type === 'variable' &&
         Array.isArray(p.variations) &&
-        p.variations.some((v) => `${p.sku}${v.skuSuffix || ''}`.toLowerCase() === normSku)
+        p.variations.some(
+          (v) => `${String(p.sku || '').trim()}${v?.skuSuffix || ''}`.toLowerCase() === normSku
+        )
     );
     if (byVariation) return byVariation;
   }
 
-  const normBarcode = barcode.trim().toLowerCase();
+  const normBarcode = String(barcode || '').trim().toLowerCase();
   if (normBarcode) {
-    return existingProducts.find((p) => (p.barcode || '').toLowerCase() === normBarcode);
+    return existingProducts.find(
+      (p) => String(p?.barcode || '').trim().toLowerCase() === normBarcode
+    );
   }
   return undefined;
 }
@@ -454,6 +585,7 @@ export function processAndValidateRows(
 ): ParsedImportRow[] {
   const seenSkusInFile = new Set<string>();
   const hasStockColumn = Boolean(mapping.stockQuantity);
+  const batchSeed = Date.now().toString().slice(-5);
 
   return rawRows.map((raw, index) => {
     const errors: string[] = [];
@@ -470,10 +602,10 @@ export function processAndValidateRows(
     // Check existing product by SKU (including variation SKU) or barcode
     const existingMatch = findExistingProductMatch(existingProducts, rawSku, rawBarcode);
     if (!rawSku && existingMatch) {
-      rawSku = existingMatch.sku;
+      rawSku = String(existingMatch.sku || '');
     }
     if (!rawName && existingMatch) {
-      rawName = existingMatch.name;
+      rawName = String(existingMatch.name || '');
     }
 
     // Numeric fields
@@ -522,7 +654,7 @@ export function processAndValidateRows(
 
     if (!rawSku) {
       // Auto-generate deterministic unique SKU per row
-      rawSku = `PRD-IMP-${Date.now().toString().slice(-5)}-${index + 1}`;
+      rawSku = `PRD-IMP-${batchSeed}-${index + 1}`;
       warnings.push(`SKU auto-généré : ${rawSku}`);
     }
 

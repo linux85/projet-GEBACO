@@ -174,6 +174,7 @@ export interface Product {
   profitMargin: number; // %
   sellingPrice: number; // Auto calculated: purchasePrice * (1 + margin/100) + tax
   locationStock: Record<string, number>; // locationId -> quantity
+  description?: string;
   // Variable product attributes:
   variations?: VariationValue[];
   variationTemplateId?: string;
