@@ -6,12 +6,18 @@ import {
   resetERPState,
   computeAlerts,
   normalizeERPState,
+  extractSharedERPData,
+  getSyncMetadata,
+  markLocalDataModified,
+  markCloudSyncCompleted,
 } from '../lib/storage';
 import {
   saveERPStateToCloud,
-  loadERPStateFromCloud,
+  loadERPStateFromCloudDetailed,
   subscribeToERPStateCloud,
   auth,
+  beginFirebaseAuthAction,
+  getFirebaseAuthEpoch,
   firebaseSignOut,
   signInWithEmailAndPassword,
   onAuthStateChanged,
@@ -208,6 +214,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [idleTimeoutMs, setIdleTimeoutMs] = useState<number>(DEFAULT_IDLE_TIMEOUT_MS);
   const [warningLeadMs, setWarningLeadMs] = useState<number>(DEFAULT_WARNING_LEAD_MS);
   const [firebaseAuthUid, setFirebaseAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
+  const stateRef = useRef<ERPState>(state);
+  stateRef.current = state;
+  const lastSavedSharedJsonRef = useRef<string>(JSON.stringify(extractSharedERPData(state)));
+  const pendingCloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingLogoutFlushRef = useRef<Promise<void> | null>(null);
   const isInitialCloudLoadDone = useRef(false);
   const isSyncingFromCloud = useRef(false);
 
@@ -269,65 +280,102 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let unsubscribeSnapshot: (() => void) | null = null;
     let cancelled = false;
 
+    // Reset initial cloud-load gate whenever Firebase auth user changes so login never races ahead and overwrites cloud
+    isInitialCloudLoadDone.current = false;
+
     async function initCloudSync() {
       if (!navigator.onLine) {
         setCloudSyncStatus('offline');
-        isInitialCloudLoadDone.current = true;
         return;
       }
 
       // Firestore rules require an authenticated Firebase session
       if (!firebaseAuthUid) {
-        isInitialCloudLoadDone.current = true;
         return;
       }
 
       try {
         setCloudSyncStatus('syncing');
-        const cloudData = await loadERPStateFromCloud();
+        const cloudResult = await loadERPStateFromCloudDetailed();
         if (cancelled) return;
 
-        if (cloudData && cloudData.businesses && cloudData.businesses.length > 0) {
-          isSyncingFromCloud.current = true;
-          setState((prev) => {
-            const userStillExists = cloudData.users?.some((u) => u.id === prev.currentUserId);
-            const validUserId = userStillExists
-              ? prev.currentUserId
-              : cloudData.users?.[0]?.id || prev.currentUserId;
-            const bizStillExists = cloudData.businesses?.some((b) => b.id === prev.currentBusinessId);
-            const validBizId = bizStillExists
-              ? prev.currentBusinessId
-              : cloudData.businesses?.[0]?.id || prev.currentBusinessId;
+        if (
+          cloudResult.status === 'found' &&
+          cloudResult.data &&
+          cloudResult.data.businesses &&
+          cloudResult.data.businesses.length > 0
+        ) {
+          const syncMeta = getSyncMetadata();
+          const localMutationMs = syncMeta.lastLocalMutationAt
+            ? Date.parse(syncMeta.lastLocalMutationAt)
+            : 0;
+          const cloudUpdatedMs = cloudResult.updatedAt ? Date.parse(cloudResult.updatedAt) : 0;
+          const localIsNewer =
+            syncMeta.hasPendingCloudSync &&
+            localMutationMs > 0 &&
+            (!cloudUpdatedMs || localMutationMs > cloudUpdatedMs);
 
-            const merged = normalizeERPState(
-              {
-                ...prev,
-                ...cloudData,
-              },
-              {
-                currentUserId: validUserId,
-                currentBusinessId: validBizId,
-                currentLocationId: prev.currentLocationId,
-                isAuthenticated: prev.isAuthenticated,
-                language: prev.language,
+          if (localIsNewer) {
+            const nowIso = new Date().toISOString();
+            const saved = await saveERPStateToCloud(stateRef.current, nowIso);
+            if (!cancelled) {
+              if (saved) {
+                markCloudSyncCompleted(nowIso);
+                setLastCloudSyncTime(new Date());
+                setCloudSyncStatus('synced');
+              } else {
+                setCloudSyncStatus('error');
               }
-            );
-            saveERPState(merged);
-            return merged;
-          });
-          setLastCloudSyncTime(new Date());
-          setCloudSyncStatus('synced');
-        } else {
-          // If no data exists in cloud yet, bootstrap initial state to Firestore
-          const saved = await saveERPStateToCloud(state);
+            }
+          } else {
+            const cloudData = cloudResult.data;
+            isSyncingFromCloud.current = true;
+            setState((prev) => {
+              const userStillExists = cloudData.users?.some((u) => u.id === prev.currentUserId);
+              const validUserId = userStillExists
+                ? prev.currentUserId
+                : cloudData.users?.[0]?.id || prev.currentUserId;
+              const bizStillExists = cloudData.businesses?.some((b) => b.id === prev.currentBusinessId);
+              const validBizId = bizStillExists
+                ? prev.currentBusinessId
+                : cloudData.businesses?.[0]?.id || prev.currentBusinessId;
+
+              const merged = normalizeERPState(
+                {
+                  ...prev,
+                  ...cloudData,
+                },
+                {
+                  currentUserId: validUserId,
+                  currentBusinessId: validBizId,
+                  currentLocationId: prev.currentLocationId,
+                  isAuthenticated: prev.isAuthenticated,
+                  language: prev.language,
+                }
+              );
+              saveERPState(merged);
+              return merged;
+            });
+            markCloudSyncCompleted(cloudResult.updatedAt);
+            setLastCloudSyncTime(new Date());
+            setCloudSyncStatus('synced');
+          }
+        } else if (cloudResult.status === 'missing') {
+          // Only bootstrap Firestore when the cloud document genuinely does not exist yet
+          const nowIso = new Date().toISOString();
+          const saved = await saveERPStateToCloud(stateRef.current, nowIso);
           if (!cancelled) {
             if (saved) {
+              markCloudSyncCompleted(nowIso);
               setLastCloudSyncTime(new Date());
               setCloudSyncStatus('synced');
             } else {
               setCloudSyncStatus('error');
             }
           }
+        } else {
+          // Read failed (network/permission): never overwrite Firestore with local state
+          if (!cancelled) setCloudSyncStatus('error');
         }
       } catch (err) {
         console.error('Error initializing cloud sync with Firestore:', err);
@@ -339,8 +387,21 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (cancelled) return;
 
       // Real-time listener for multi-device / multi-tab live sync
-      unsubscribeSnapshot = subscribeToERPStateCloud((incomingData) => {
+      unsubscribeSnapshot = subscribeToERPStateCloud((incomingData, incomingUpdatedAt) => {
         if (incomingData && incomingData.businesses && incomingData.businesses.length > 0) {
+          const syncMeta = getSyncMetadata();
+          const localMutationMs = syncMeta.lastLocalMutationAt
+            ? Date.parse(syncMeta.lastLocalMutationAt)
+            : 0;
+          const incomingMs = incomingUpdatedAt ? Date.parse(incomingUpdatedAt) : 0;
+          if (
+            syncMeta.hasPendingCloudSync &&
+            localMutationMs > 0 &&
+            (!incomingMs || localMutationMs > incomingMs)
+          ) {
+            return;
+          }
+
           isSyncingFromCloud.current = true;
           setState((prev) => {
             const userStillExists = incomingData.users?.some((u) => u.id === prev.currentUserId);
@@ -368,6 +429,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             saveERPState(merged);
             return merged;
           });
+          markCloudSyncCompleted(incomingUpdatedAt);
           setLastCloudSyncTime(new Date());
           setCloudSyncStatus('synced');
         }
@@ -386,12 +448,20 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     saveERPState(state);
 
-    if (!isInitialCloudLoadDone.current) return;
+    const currentSharedJson = JSON.stringify(extractSharedERPData(state));
+    const sharedChanged = currentSharedJson !== lastSavedSharedJsonRef.current;
+    lastSavedSharedJsonRef.current = currentSharedJson;
 
     if (isSyncingFromCloud.current) {
       isSyncingFromCloud.current = false;
       return;
     }
+
+    if (sharedChanged && state.isAuthenticated) {
+      markLocalDataModified();
+    }
+
+    if (!isInitialCloudLoadDone.current) return;
 
     if (!state.isAuthenticated || !auth.currentUser) {
       return;
@@ -402,11 +472,21 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    if (!sharedChanged && !getSyncMetadata().hasPendingCloudSync) {
+      return;
+    }
+
     setCloudSyncStatus('syncing');
+    if (pendingCloudSaveTimerRef.current) {
+      clearTimeout(pendingCloudSaveTimerRef.current);
+    }
     const timer = setTimeout(async () => {
+      pendingCloudSaveTimerRef.current = null;
       try {
-        const success = await saveERPStateToCloud(state);
+        const nowIso = new Date().toISOString();
+        const success = await saveERPStateToCloud(state, nowIso);
         if (success) {
+          markCloudSyncCompleted(nowIso);
           setLastCloudSyncTime(new Date());
           setCloudSyncStatus('synced');
         } else {
@@ -416,17 +496,29 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setCloudSyncStatus('error');
       }
     }, 500);
+    pendingCloudSaveTimerRef.current = timer;
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      if (pendingCloudSaveTimerRef.current === timer) {
+        pendingCloudSaveTimerRef.current = null;
+      }
+    };
   }, [state]);
 
   useEffect(() => {
     const handleOnline = () => {
       setIsOffline(false);
+      const current = stateRef.current;
+      if (!current.isAuthenticated || !auth.currentUser || !getSyncMetadata().hasPendingCloudSync) {
+        return;
+      }
       setCloudSyncStatus('syncing');
-      saveERPStateToCloud(state)
+      const nowIso = new Date().toISOString();
+      saveERPStateToCloud(current, nowIso)
         .then((ok) => {
           if (ok) {
+            markCloudSyncCompleted(nowIso);
             setLastCloudSyncTime(new Date());
             setCloudSyncStatus('synced');
           } else {
@@ -439,13 +531,29 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setIsOffline(true);
       setCloudSyncStatus('offline');
     };
+    const handleVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden') {
+        const current = stateRef.current;
+        saveERPState(current);
+        if (current.isAuthenticated && auth.currentUser && navigator.onLine && getSyncMetadata().hasPendingCloudSync) {
+          const nowIso = new Date().toISOString();
+          void saveERPStateToCloud(current, nowIso).then((ok) => {
+            if (ok) markCloudSyncCompleted(nowIso);
+          });
+        }
+      }
+    };
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibilityOrHide);
+    window.addEventListener('pagehide', handleVisibilityOrHide);
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibilityOrHide);
+      window.removeEventListener('pagehide', handleVisibilityOrHide);
     };
-  }, [state]);
+  }, []);
 
   // Force manual cloud sync
   const forceCloudSync = async (): Promise<boolean> => {
@@ -455,8 +563,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     setCloudSyncStatus('syncing');
     try {
-      const success = await saveERPStateToCloud(state);
+      const nowIso = new Date().toISOString();
+      const success = await saveERPStateToCloud(stateRef.current, nowIso);
       if (success) {
+        markCloudSyncCompleted(nowIso);
         setLastCloudSyncTime(new Date());
         setCloudSyncStatus('synced');
         return true;
@@ -618,6 +728,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     photoURL?: string | null;
     firebaseIdToken?: string;
   }): Promise<{ success: boolean; error?: string }> => {
+    if (pendingLogoutFlushRef.current) {
+      await pendingLogoutFlushRef.current.catch(() => {});
+    }
     const normalizedEmail = profile.email.trim().toLowerCase();
     const idToken =
       profile.firebaseIdToken || (await auth.currentUser?.getIdToken().catch(() => undefined));
@@ -696,11 +809,17 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             : targetUser.locationIds,
         };
         const updatedUsers = prev.users.map((u) => (u.id === targetUser.id ? updatedTarget : u));
+        const prevBizExists = prev.businesses.some((b) => b.id === prev.currentBusinessId);
+        const canKeepPrevBiz =
+          prevBizExists && (isAdminAccount || updatedTarget.roleId === 'role-admin');
+        const resolvedBizId = canKeepPrevBiz
+          ? prev.currentBusinessId
+          : updatedTarget.businessId || prev.currentBusinessId;
         const next: ERPState = {
           ...prev,
           users: updatedUsers,
           currentUserId: updatedTarget.id,
-          currentBusinessId: updatedTarget.businessId || prev.currentBusinessId,
+          currentBusinessId: resolvedBizId,
           currentLocationId: resolveLocationForUser(updatedTarget, prev.currentLocationId),
           isAuthenticated: true,
         };
@@ -754,6 +873,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     emailInput: string,
     passwordInput: string
   ): Promise<{ success: boolean; error?: string }> => {
+    if (pendingLogoutFlushRef.current) {
+      await pendingLogoutFlushRef.current.catch(() => {});
+    }
     const trimmedEmail = emailInput.trim();
     const normalizedEmail = trimmedEmail.toLowerCase();
 
@@ -810,11 +932,17 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             isActive: isAdminAccount ? true : matched.isActive,
           };
           const nextUsers = prev.users.map((u) => (u.id === matched.id ? updatedMatched : u));
+          const prevBizExists = prev.businesses.some((b) => b.id === prev.currentBusinessId);
+          const canKeepPrevBiz =
+            prevBizExists && (isAdminAccount || updatedMatched.roleId === 'role-admin');
+          const resolvedBizId = canKeepPrevBiz
+            ? prev.currentBusinessId
+            : updatedMatched.businessId || serverAuth.businessId || prev.currentBusinessId;
           const next: ERPState = {
             ...prev,
             users: nextUsers,
             currentUserId: updatedMatched.id,
-            currentBusinessId: updatedMatched.businessId || serverAuth.businessId || prev.currentBusinessId,
+            currentBusinessId: resolvedBizId,
             currentLocationId: resolveLocationForUser(updatedMatched, prev.currentLocationId),
             isAuthenticated: true,
           };
@@ -910,10 +1038,19 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const logout = (reasonMessage?: string) => {
+    const hadPendingTimer = Boolean(pendingCloudSaveTimerRef.current);
+    if (pendingCloudSaveTimerRef.current) {
+      clearTimeout(pendingCloudSaveTimerRef.current);
+      pendingCloudSaveTimerRef.current = null;
+    }
+
+    const snapshotToFlush = stateRef.current;
+    saveERPState({
+      ...snapshotToFlush,
+      isAuthenticated: false,
+    });
+
     void revokeServerSession();
-    try {
-      firebaseSignOut(auth).catch(() => {});
-    } catch {}
     setLogoutReason(
       typeof reasonMessage === 'string' && reasonMessage.trim().length > 0 ? reasonMessage : null
     );
@@ -925,6 +1062,38 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveERPState(next);
       return next;
     });
+
+    const logoutEpoch = beginFirebaseAuthAction();
+    const flushAndSignOut = async () => {
+      try {
+        if (
+          auth.currentUser &&
+          navigator.onLine &&
+          (hadPendingTimer || getSyncMetadata().hasPendingCloudSync)
+        ) {
+          const nowIso = new Date().toISOString();
+          const ok = await saveERPStateToCloud(snapshotToFlush, nowIso);
+          if (ok) {
+            markCloudSyncCompleted(nowIso);
+          }
+        }
+      } catch {
+        // Pending flag stays in localStorage so next login pushes local changes
+      } finally {
+        if (getFirebaseAuthEpoch() === logoutEpoch) {
+          try {
+            await firebaseSignOut(auth);
+          } catch {}
+        }
+      }
+    };
+
+    const flushPromise = flushAndSignOut().finally(() => {
+      if (pendingLogoutFlushRef.current === flushPromise) {
+        pendingLogoutFlushRef.current = null;
+      }
+    });
+    pendingLogoutFlushRef.current = flushPromise;
   };
 
   // Listen for 401 SESSION_EXPIRED responses from any authenticated fetch call

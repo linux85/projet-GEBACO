@@ -48,6 +48,74 @@ import {
 
 const STORAGE_KEY = 'erp_app_state_v1';
 const SESSION_STORAGE_KEY = 'erp_client_session_v1';
+const SYNC_META_KEY = 'erp_sync_meta_v1';
+
+export interface ERPSyncMetadata {
+  hasPendingCloudSync: boolean;
+  lastLocalMutationAt?: string;
+  lastCloudSyncedAt?: string;
+}
+
+export function getSyncMetadata(): ERPSyncMetadata {
+  try {
+    const raw = localStorage.getItem(SYNC_META_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          hasPendingCloudSync: Boolean(parsed.hasPendingCloudSync),
+          lastLocalMutationAt:
+            typeof parsed.lastLocalMutationAt === 'string' ? parsed.lastLocalMutationAt : undefined,
+          lastCloudSyncedAt:
+            typeof parsed.lastCloudSyncedAt === 'string' ? parsed.lastCloudSyncedAt : undefined,
+        };
+      }
+    }
+  } catch {
+    // Ignore localStorage parse failures
+  }
+  return { hasPendingCloudSync: false };
+}
+
+export function markLocalDataModified(timestamp: string = new Date().toISOString()): void {
+  try {
+    const current = getSyncMetadata();
+    localStorage.setItem(
+      SYNC_META_KEY,
+      JSON.stringify({
+        ...current,
+        hasPendingCloudSync: true,
+        lastLocalMutationAt: timestamp,
+      })
+    );
+  } catch {
+    // Ignore localStorage quota errors
+  }
+}
+
+export function markCloudSyncCompleted(cloudUpdatedAt?: string): void {
+  try {
+    const current = getSyncMetadata();
+    localStorage.setItem(
+      SYNC_META_KEY,
+      JSON.stringify({
+        ...current,
+        hasPendingCloudSync: false,
+        lastCloudSyncedAt: cloudUpdatedAt || new Date().toISOString(),
+      })
+    );
+  } catch {
+    // Ignore localStorage quota errors
+  }
+}
+
+export function clearSyncMetadata(): void {
+  try {
+    localStorage.removeItem(SYNC_META_KEY);
+  } catch {
+    // Ignore
+  }
+}
 
 export interface ERPClientSession {
   currentBusinessId: string;
@@ -327,6 +395,7 @@ export function saveERPState(state: ERPState) {
 export function resetERPState(): ERPState {
   localStorage.removeItem(STORAGE_KEY);
   localStorage.removeItem(SESSION_STORAGE_KEY);
+  clearSyncMetadata();
   const fresh = getInitialERPState();
   saveERPState(fresh);
   return fresh;

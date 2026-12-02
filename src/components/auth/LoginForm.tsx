@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { AlertCircle, Clock, Eye, EyeOff, Loader2, Lock, Mail } from 'lucide-react';
-import { auth, signInWithEmailAndPassword, signInWithGoogle } from '../../lib/firebase';
+import { auth, beginFirebaseAuthAction, signInWithEmailAndPassword, signInWithGoogle } from '../../lib/firebase';
 import gebacoLogo from '../../assets/images/logo_gebaco_1788877200494.jpg';
 
 export interface AuthenticatedUserProfile {
@@ -108,6 +108,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
       return;
     }
 
+    beginFirebaseAuthAction();
     setIsLoading(true);
     setLoadingMethod('email');
 
@@ -148,6 +149,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
     setGlobalError(null);
     onDismissSessionNotice?.();
     setErrors({});
+    beginFirebaseAuthAction();
     setIsLoading(true);
     setLoadingMethod('google');
 

@@ -127,10 +127,19 @@ testConnection().catch(() => {});
 const CLOUD_STATE_DOC_ID = 'master_erp_state';
 const CLOUD_STATE_COLLECTION = 'erp_state';
 
+export interface CloudStateLoadResult {
+  status: 'found' | 'missing' | 'error';
+  data: ERPSharedData | null;
+  updatedAt?: string;
+}
+
 /**
  * Save complete ERP Shared Data to Firebase Firestore (without client auth/user session)
  */
-export async function saveERPStateToCloud(state: ERPState | ERPSharedData): Promise<boolean> {
+export async function saveERPStateToCloud(
+  state: ERPState | ERPSharedData,
+  explicitUpdatedAt?: string
+): Promise<boolean> {
   const docRef = doc(db, CLOUD_STATE_COLLECTION, CLOUD_STATE_DOC_ID);
   const path = `${CLOUD_STATE_COLLECTION}/${CLOUD_STATE_DOC_ID}`;
 
@@ -140,12 +149,18 @@ export async function saveERPStateToCloud(state: ERPState | ERPSharedData): Prom
       'isAuthenticated' in state ? extractSharedERPData(state as ERPState) : (state as ERPSharedData);
 
     const payload = JSON.stringify(sharedData);
+    if (payload.length > 990000) {
+      console.warn(
+        `ERP cloud payload size (${payload.length} chars) approaches Firestore 1MB limit.`
+      );
+    }
+
     await setDoc(
       docRef,
       {
         id: CLOUD_STATE_DOC_ID,
         businessId: sharedData.businesses?.[0]?.id || 'biz-1',
-        updatedAt: new Date().toISOString(),
+        updatedAt: explicitUpdatedAt || new Date().toISOString(),
         payload,
       },
       { merge: true }
@@ -158,9 +173,9 @@ export async function saveERPStateToCloud(state: ERPState | ERPSharedData): Prom
 }
 
 /**
- * Load ERP Shared Data from Firebase Firestore
+ * Load ERP Shared Data from Firebase Firestore with status & timestamp metadata
  */
-export async function loadERPStateFromCloud(): Promise<ERPSharedData | null> {
+export async function loadERPStateFromCloudDetailed(): Promise<CloudStateLoadResult> {
   const docRef = doc(db, CLOUD_STATE_COLLECTION, CLOUD_STATE_DOC_ID);
   const path = `${CLOUD_STATE_COLLECTION}/${CLOUD_STATE_DOC_ID}`;
 
@@ -169,22 +184,35 @@ export async function loadERPStateFromCloud(): Promise<ERPSharedData | null> {
     if (snap.exists()) {
       const data = snap.data();
       if (data && data.payload) {
-        const parsed = JSON.parse(data.payload);
-        return parsed as ERPSharedData;
+        const parsed = JSON.parse(data.payload) as ERPSharedData;
+        return {
+          status: 'found',
+          data: parsed,
+          updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+        };
       }
+      return { status: 'missing', data: null };
     }
-    return null;
+    return { status: 'missing', data: null };
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, path);
-    return null;
+    return { status: 'error', data: null };
   }
+}
+
+/**
+ * Load ERP Shared Data from Firebase Firestore
+ */
+export async function loadERPStateFromCloud(): Promise<ERPSharedData | null> {
+  const result = await loadERPStateFromCloudDetailed();
+  return result.data;
 }
 
 /**
  * Real-time subscription to cloud ERP updates (Shared Data only)
  */
 export function subscribeToERPStateCloud(
-  onUpdate: (data: ERPSharedData) => void,
+  onUpdate: (data: ERPSharedData, updatedAt?: string) => void,
   onError?: (err: any) => void
 ): () => void {
   const docRef = doc(db, CLOUD_STATE_COLLECTION, CLOUD_STATE_DOC_ID);
@@ -198,7 +226,10 @@ export function subscribeToERPStateCloud(
           const data = snapshot.data();
           if (data && data.payload) {
             const parsed = JSON.parse(data.payload);
-            onUpdate(parsed as ERPSharedData);
+            onUpdate(
+              parsed as ERPSharedData,
+              typeof data.updatedAt === 'string' ? data.updatedAt : undefined
+            );
           }
         } catch (parseErr) {
           console.error('Failed to parse incoming cloud ERP state:', parseErr);
@@ -411,10 +442,22 @@ export async function listFilesInFirebaseStorage(
    FIREBASE AUTHENTICATION (Email & Password + Google Sign-In)
    ========================================================================= */
 
+let activeAuthEpoch = 0;
+
+export function beginFirebaseAuthAction(): number {
+  activeAuthEpoch += 1;
+  return activeAuthEpoch;
+}
+
+export function getFirebaseAuthEpoch(): number {
+  return activeAuthEpoch;
+}
+
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export async function signInWithGoogle() {
+  beginFirebaseAuthAction();
   return signInWithPopup(auth, googleProvider);
 }
 
