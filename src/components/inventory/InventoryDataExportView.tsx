@@ -592,7 +592,7 @@ export const InventoryDataExportView: React.FC<InventoryDataExportViewProps> = (
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 overflow-x-clip">
       {/* SUCCESS TOAST NOTIFICATION */}
       {downloadSuccessMessage && (
         <div className="bg-emerald-600 text-white p-3.5 rounded-xl shadow-xl flex items-center justify-between animate-fadeIn border border-emerald-400/40 text-xs font-semibold">
@@ -601,8 +601,10 @@ export const InventoryDataExportView: React.FC<InventoryDataExportViewProps> = (
             <span>{downloadSuccessMessage}</span>
           </div>
           <button
+            type="button"
             onClick={() => setDownloadSuccessMessage(null)}
-            className="text-emerald-100 hover:text-white ml-3"
+            aria-label="Fermer la notification"
+            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[28px] sm:min-h-[28px] text-emerald-100 hover:text-white ml-3"
           >
             ✕
           </button>
@@ -611,29 +613,31 @@ export const InventoryDataExportView: React.FC<InventoryDataExportViewProps> = (
 
       {/* EXPORT DATA TYPE SELECTOR TABS */}
       <div className="bg-slate-900 p-2 rounded-2xl border border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-        <div className="flex items-center space-x-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
+            type="button"
             onClick={() => setActiveExportType('products')}
-            className={`flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all ${
+            className={`flex items-center space-x-2 px-4 min-h-[44px] sm:min-h-[38px] py-2 rounded-xl text-xs font-bold transition-all ${
               activeExportType === 'products'
                 ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/40'
                 : 'text-slate-400 hover:text-white hover:bg-slate-800'
             }`}
           >
-            <Package className="w-4 h-4" />
-            <span>Catalogue & Stocks Produits ({filteredProducts.length})</span>
+            <Package className="w-4 h-4 shrink-0" />
+            <span className="tabular-nums">Catalogue &amp; Stocks Produits ({filteredProducts.length})</span>
           </button>
 
           <button
+            type="button"
             onClick={() => setActiveExportType('sales')}
-            className={`flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all ${
+            className={`flex items-center space-x-2 px-4 min-h-[44px] sm:min-h-[38px] py-2 rounded-xl text-xs font-bold transition-all ${
               activeExportType === 'sales'
                 ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/40'
                 : 'text-slate-400 hover:text-white hover:bg-slate-800'
             }`}
           >
-            <ShoppingCart className="w-4 h-4" />
-            <span>Historique des Ventes & Flux ({filteredSales.length})</span>
+            <ShoppingCart className="w-4 h-4 shrink-0" />
+            <span className="tabular-nums">Historique des Ventes &amp; Flux ({filteredSales.length})</span>
           </button>
         </div>
 

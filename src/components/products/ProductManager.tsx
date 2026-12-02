@@ -520,14 +520,20 @@ export const ProductManager: React.FC = () => {
     });
   }, [state.products, currentBusiness.id]);
 
+  const selectedProductIdSet = useMemo(() => new Set(selectedProductIds), [selectedProductIds]);
+
   // Bulk Selection Logic
   const isAllCurrentPageSelected =
     paginatedProducts.length > 0 &&
-    paginatedProducts.every((p) => selectedProductIds.includes(p.id));
+    paginatedProducts.every((p) => selectedProductIdSet.has(p.id));
 
   const isSomeCurrentPageSelected =
-    paginatedProducts.some((p) => selectedProductIds.includes(p.id)) &&
+    paginatedProducts.some((p) => selectedProductIdSet.has(p.id)) &&
     !isAllCurrentPageSelected;
+
+  const isAllFilteredProductsSelected =
+    filteredProducts.length > 0 &&
+    filteredProducts.every((p) => selectedProductIdSet.has(p.id));
 
   const handleToggleSelectAllCurrentPage = () => {
     if (isAllCurrentPageSelected) {
@@ -579,12 +585,11 @@ export const ProductManager: React.FC = () => {
     setShowExportModal(true);
   };
 
-  // Direct 1-Click CSV Export of the currently filtered catalog view
+  // Direct 1-Click CSV Export of the currently filtered & sorted catalog view
   const handleDirectExportCatalogCSV = () => {
     try {
-      const activeProducts = state.products.filter((p) => p.businessId === currentBusiness.id);
       exportProductsStockToCSV(
-        activeProducts,
+        filteredProducts,
         state.categories,
         state.brands,
         state.units,
@@ -593,7 +598,7 @@ export const ProductManager: React.FC = () => {
           locationId: selectedLocationFilter,
           categoryId: selectedCategory,
           subCategoryId: selectedSubCategory,
-          stockStatusFilter: stockFilterMode,
+          stockStatusFilter: stockFilterMode === 'low_stock' ? 'all' : stockFilterMode,
           searchQuery,
           currencySymbol: currentBusiness.currencySymbol,
           businessName: currentBusiness.name,
@@ -1216,7 +1221,7 @@ export const ProductManager: React.FC = () => {
                   </span>
                 </span>
 
-                {selectedProductIds.length < filteredProducts.length && (
+                {!isAllFilteredProductsSelected && filteredProducts.length > 0 && (
                   <button
                     type="button"
                     onClick={handleSelectAllFiltered}
@@ -1342,7 +1347,7 @@ export const ProductManager: React.FC = () => {
                   const brd = state.brands.find((b) => b.id === prd.brandId);
                   const currentStock = getProductStockForCatalog(prd, selectedLocationFilter);
                   const totalGlobalStock = getProductStockForCatalog(prd, 'all');
-                  const isSelected = selectedProductIds.includes(prd.id);
+                  const isSelected = selectedProductIdSet.has(prd.id);
 
                   return (
                     <tr
