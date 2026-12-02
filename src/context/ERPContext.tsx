@@ -119,12 +119,14 @@ interface ERPContextType {
       sellingPrice: number;
       taxRate: number;
       stockQuantity: number;
+      hasStockValue?: boolean;
       alertQuantity: number;
       description?: string;
     }[],
     options: {
       targetLocationId: string;
       duplicateStrategy: 'update' | 'skip' | 'create_unique';
+      stockUpdateMode?: 'replace' | 'add';
     }
   ) => {
     inserted: number;
@@ -133,6 +135,7 @@ interface ERPContextType {
     categoriesCreated: number;
     brandsCreated: number;
     unitsCreated: number;
+    totalUnitsImported: number;
   };
   updateProduct: (product: Product) => void;
   deleteProduct: (id: string) => void;
@@ -1397,206 +1400,275 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setState((prev) => ({ ...prev, products: [...prev.products, newProduct] }));
   };
 
-  const bulkImportProducts = (
-    items: {
-      name: string;
-      sku: string;
-      barcode?: string;
-      categoryName?: string;
-      brandName?: string;
-      unitShortName?: string;
-      purchasePrice: number;
-      profitMargin: number;
-      sellingPrice: number;
-      taxRate: number;
-      stockQuantity: number;
-      alertQuantity: number;
-      description?: string;
-    }[],
-    options: {
-      targetLocationId: string;
-      duplicateStrategy: 'update' | 'skip' | 'create_unique';
-    }
-  ) => {
+  const bulkImportProducts: ERPContextType['bulkImportProducts'] = (items, options) => {
+    const prev = stateRef.current;
+    const bizId = prev.currentBusinessId;
+    const bizLocations = prev.locations.filter((l) => l.businessId === bizId);
+    const hasExplicitTarget =
+      options.targetLocationId &&
+      options.targetLocationId !== 'all' &&
+      bizLocations.some((l) => l.id === options.targetLocationId);
+    const targetLocId = hasExplicitTarget
+      ? options.targetLocationId
+      : bizLocations.find((l) => l.isDefault)?.id ||
+        bizLocations[0]?.id ||
+        prev.locations[0]?.id ||
+        'loc-1';
+
+    const stockUpdateMode = options.stockUpdateMode || 'replace';
+
     let inserted = 0;
     let updated = 0;
     let skipped = 0;
     let categoriesCreated = 0;
     let brandsCreated = 0;
     let unitsCreated = 0;
+    let totalUnitsImported = 0;
 
-    setState((prev) => {
-      const bizId = prev.currentBusinessId;
-      const targetLocId =
-        options.targetLocationId === 'all'
-          ? prev.locations.find((l) => l.businessId === bizId)?.id || prev.locations[0]?.id || 'loc-1'
-          : options.targetLocationId;
+    const currentCategories = [...prev.categories];
+    const currentBrands = [...prev.brands];
+    const currentUnits = [...prev.units];
+    const currentProducts = [...prev.products];
+    const baseTs = Date.now();
 
-      const currentCategories = [...prev.categories];
-      const currentBrands = [...prev.brands];
-      const currentUnits = [...prev.units];
-      let currentProducts = [...prev.products];
+    const getOrCreateCategoryId = (catName?: string, seed = 0): string => {
+      if (!catName || !catName.trim()) {
+        const defaultCat = currentCategories.find((c) => c.businessId === bizId) || currentCategories[0];
+        return defaultCat?.id || 'cat-gen';
+      }
+      const trimmed = catName.trim();
+      const existing = currentCategories.find(
+        (c) => c.businessId === bizId && c.name.toLowerCase() === trimmed.toLowerCase()
+      );
+      if (existing) return existing.id;
 
-      // Helper to find or create category
-      const getOrCreateCategoryId = (catName?: string): string => {
-        if (!catName || !catName.trim()) {
-          const defaultCat = currentCategories.find((c) => c.businessId === bizId) || currentCategories[0];
-          return defaultCat?.id || 'cat-gen';
+      const newCat: Category = {
+        id: `cat-${baseTs}-${seed}-${Math.floor(Math.random() * 10000)}`,
+        businessId: bizId,
+        name: trimmed,
+        code: `CAT-${trimmed.slice(0, 3).toUpperCase()}`,
+      };
+      currentCategories.push(newCat);
+      categoriesCreated++;
+      return newCat.id;
+    };
+
+    const getOrCreateBrandId = (brandName?: string, seed = 0): string | undefined => {
+      if (!brandName || !brandName.trim() || brandName.trim() === '-') return undefined;
+      const trimmed = brandName.trim();
+      const existing = currentBrands.find(
+        (b) => b.businessId === bizId && b.name.toLowerCase() === trimmed.toLowerCase()
+      );
+      if (existing) return existing.id;
+
+      const newBrand: Brand = {
+        id: `brd-${baseTs}-${seed}-${Math.floor(Math.random() * 10000)}`,
+        businessId: bizId,
+        name: trimmed,
+        description: `Marque importée (${trimmed})`,
+      };
+      currentBrands.push(newBrand);
+      brandsCreated++;
+      return newBrand.id;
+    };
+
+    const getOrCreateUnitId = (unitName?: string, seed = 0): string => {
+      if (!unitName || !unitName.trim()) {
+        const defaultUnit = currentUnits.find((u) => u.businessId === bizId) || currentUnits[0];
+        return defaultUnit?.id || 'unit-pcs';
+      }
+      const trimmed = unitName.trim();
+      const existing = currentUnits.find(
+        (u) =>
+          u.businessId === bizId &&
+          (u.shortName.toLowerCase() === trimmed.toLowerCase() ||
+            u.name.toLowerCase() === trimmed.toLowerCase())
+      );
+      if (existing) return existing.id;
+
+      const newUnit: Unit = {
+        id: `unit-${baseTs}-${seed}-${Math.floor(Math.random() * 10000)}`,
+        businessId: bizId,
+        name: trimmed,
+        shortName: trimmed.length > 5 ? trimmed.slice(0, 4) : trimmed,
+        allowDecimal: true,
+      };
+      currentUnits.push(newUnit);
+      unitsCreated++;
+      return newUnit.id;
+    };
+
+    items.forEach((item, index) => {
+      let sku = (item.sku || '').trim();
+      const barcode = (item.barcode || '').trim();
+      const lowerSku = sku.toLowerCase();
+
+      // Match existing product by direct SKU, variation SKU, or barcode
+      let existingProdIndex = -1;
+      let matchedVariationIndex = -1;
+
+      if (lowerSku) {
+        existingProdIndex = currentProducts.findIndex(
+          (p) => p.businessId === bizId && p.sku.toLowerCase() === lowerSku
+        );
+        if (existingProdIndex === -1) {
+          for (let i = 0; i < currentProducts.length; i++) {
+            const p = currentProducts[i];
+            if (p.businessId !== bizId || p.type !== 'variable' || !Array.isArray(p.variations)) {
+              continue;
+            }
+            const vIdx = p.variations.findIndex(
+              (v) => `${p.sku}${v.skuSuffix || ''}`.toLowerCase() === lowerSku
+            );
+            if (vIdx >= 0) {
+              existingProdIndex = i;
+              matchedVariationIndex = vIdx;
+              break;
+            }
+          }
         }
-        const trimmed = catName.trim();
-        const existing = currentCategories.find(
-          (c) => c.businessId === bizId && c.name.toLowerCase() === trimmed.toLowerCase()
+      }
+
+      if (existingProdIndex === -1 && barcode) {
+        existingProdIndex = currentProducts.findIndex(
+          (p) => p.businessId === bizId && (p.barcode || '').toLowerCase() === barcode.toLowerCase()
         );
-        if (existing) return existing.id;
+      }
 
-        const newCat: Category = {
-          id: `cat-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
-          businessId: bizId,
-          name: trimmed,
-          code: `CAT-${trimmed.slice(0, 3).toUpperCase()}`,
-        };
-        currentCategories.push(newCat);
-        categoriesCreated++;
-        return newCat.id;
-      };
+      const resolvedName =
+        (item.name || '').trim() ||
+        (existingProdIndex >= 0 ? currentProducts[existingProdIndex].name : '');
+      if (!resolvedName) {
+        skipped++;
+        return;
+      }
 
-      // Helper to find or create brand
-      const getOrCreateBrandId = (brandName?: string): string | undefined => {
-        if (!brandName || !brandName.trim()) return undefined;
-        const trimmed = brandName.trim();
-        const existing = currentBrands.find(
-          (b) => b.businessId === bizId && b.name.toLowerCase() === trimmed.toLowerCase()
-        );
-        if (existing) return existing.id;
+      if (!sku) {
+        sku = `PRD-${String(baseTs).slice(-6)}-${index + 1}`;
+      }
 
-        const newBrand: Brand = {
-          id: `brd-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
-          businessId: bizId,
-          name: trimmed,
-          description: `Marque importée (${trimmed})`,
-        };
-        currentBrands.push(newBrand);
-        brandsCreated++;
-        return newBrand.id;
-      };
+      const categoryId = getOrCreateCategoryId(item.categoryName, index);
+      const brandId = getOrCreateBrandId(item.brandName, index);
+      const unitId = getOrCreateUnitId(item.unitShortName, index);
+      const shouldApplyStock = item.hasStockValue !== false;
+      const incomingQty = Math.max(0, Number(item.stockQuantity) || 0);
 
-      // Helper to find or create unit
-      const getOrCreateUnitId = (unitName?: string): string => {
-        if (!unitName || !unitName.trim()) {
-          const defaultUnit = currentUnits.find((u) => u.businessId === bizId) || currentUnits[0];
-          return defaultUnit?.id || 'unit-pcs';
-        }
-        const trimmed = unitName.trim();
-        const existing = currentUnits.find(
-          (u) =>
-            u.businessId === bizId &&
-            (u.shortName.toLowerCase() === trimmed.toLowerCase() ||
-              u.name.toLowerCase() === trimmed.toLowerCase())
-        );
-        if (existing) return existing.id;
-
-        const newUnit: Unit = {
-          id: `unit-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
-          businessId: bizId,
-          name: trimmed,
-          shortName: trimmed.length > 5 ? trimmed.slice(0, 4) : trimmed,
-          allowDecimal: true,
-        };
-        currentUnits.push(newUnit);
-        unitsCreated++;
-        return newUnit.id;
-      };
-
-      // Process product items
-      items.forEach((item, index) => {
-        if (!item.name || !item.name.trim()) {
+      if (existingProdIndex >= 0) {
+        if (options.duplicateStrategy === 'skip') {
           skipped++;
           return;
         }
 
-        let sku = (item.sku || '').trim();
-        if (!sku) {
-          sku = `PRD-${Date.now().toString().slice(-6)}-${index + 1}`;
-        }
+        if (options.duplicateStrategy === 'update') {
+          const existing = currentProducts[existingProdIndex];
+          const updatedStockMap = { ...(existing.locationStock || {}) };
+          let nextVariations = existing.variations ? [...existing.variations] : undefined;
 
-        const categoryId = getOrCreateCategoryId(item.categoryName);
-        const brandId = getOrCreateBrandId(item.brandName);
-        const unitId = getOrCreateUnitId(item.unitShortName);
-
-        const existingProdIndex = currentProducts.findIndex(
-          (p) => p.businessId === bizId && p.sku.toLowerCase() === sku.toLowerCase()
-        );
-
-        if (existingProdIndex >= 0) {
-          if (options.duplicateStrategy === 'skip') {
-            skipped++;
-            return;
-          }
-
-          if (options.duplicateStrategy === 'update') {
-            const existing = currentProducts[existingProdIndex];
-            const updatedStockMap = { ...(existing.locationStock || {}) };
-            
-            // Set or add stock to target location
-            updatedStockMap[targetLocId] = item.stockQuantity;
-
-            currentProducts[existingProdIndex] = {
-              ...existing,
-              name: item.name.trim(),
-              barcode: item.barcode || existing.barcode,
-              categoryId,
-              brandId: brandId || existing.brandId,
-              unitId,
-              purchasePrice: item.purchasePrice > 0 ? item.purchasePrice : existing.purchasePrice,
-              profitMargin: item.profitMargin > 0 ? item.profitMargin : existing.profitMargin,
-              sellingPrice: item.sellingPrice > 0 ? item.sellingPrice : existing.sellingPrice,
-              taxRate: item.taxRate !== undefined ? item.taxRate : existing.taxRate,
-              alertQuantity: item.alertQuantity > 0 ? item.alertQuantity : existing.alertQuantity,
-              locationStock: updatedStockMap,
+          if (existing.type === 'variable' && nextVariations && nextVariations.length > 0) {
+            const vIdxToUpdate = matchedVariationIndex >= 0 ? matchedVariationIndex : 0;
+            const targetVar = nextVariations[vIdxToUpdate];
+            const varStockMap = { ...(targetVar.locationStock || {}) };
+            if (shouldApplyStock) {
+              const prevQty = Number(varStockMap[targetLocId] || 0);
+              varStockMap[targetLocId] =
+                stockUpdateMode === 'add' ? prevQty + incomingQty : incomingQty;
+              totalUnitsImported += incomingQty;
+            }
+            nextVariations[vIdxToUpdate] = {
+              ...targetVar,
+              purchasePrice:
+                item.purchasePrice > 0 ? item.purchasePrice : targetVar.purchasePrice,
+              profitMargin:
+                item.profitMargin > 0 ? item.profitMargin : targetVar.profitMargin,
+              sellingPrice:
+                item.sellingPrice > 0 ? item.sellingPrice : targetVar.sellingPrice,
+              locationStock: varStockMap,
             };
-            updated++;
-            return;
+
+            // Recompute parent locationStock total for target location
+            updatedStockMap[targetLocId] = nextVariations.reduce(
+              (sum, v) => sum + Number(v.locationStock?.[targetLocId] || 0),
+              0
+            );
+          } else if (shouldApplyStock) {
+            const prevQty = Number(updatedStockMap[targetLocId] || 0);
+            updatedStockMap[targetLocId] =
+              stockUpdateMode === 'add' ? prevQty + incomingQty : incomingQty;
+            totalUnitsImported += incomingQty;
           }
 
-          if (options.duplicateStrategy === 'create_unique') {
-            sku = `${sku}-${Math.floor(100 + Math.random() * 900)}`;
-          }
+          currentProducts[existingProdIndex] = {
+            ...existing,
+            name: resolvedName,
+            barcode: barcode || existing.barcode,
+            categoryId: item.categoryName && item.categoryName !== 'Général' ? categoryId : existing.categoryId,
+            ...(brandId || existing.brandId ? { brandId: brandId || existing.brandId } : {}),
+            unitId: item.unitShortName && item.unitShortName !== 'pcs' ? unitId : existing.unitId,
+            purchasePrice: item.purchasePrice > 0 ? item.purchasePrice : existing.purchasePrice,
+            profitMargin: item.profitMargin > 0 ? item.profitMargin : existing.profitMargin,
+            sellingPrice: item.sellingPrice > 0 ? item.sellingPrice : existing.sellingPrice,
+            taxRate: item.taxRate !== undefined ? item.taxRate : existing.taxRate,
+            alertQuantity: item.alertQuantity > 0 ? item.alertQuantity : existing.alertQuantity,
+            locationStock: updatedStockMap,
+            ...(nextVariations ? { variations: nextVariations } : {}),
+          };
+          updated++;
+          return;
         }
 
-        // Insert new product
-        const newProduct: Product = {
-          id: `prd-${Date.now()}-${index}-${Math.floor(Math.random() * 1000)}`,
-          businessId: bizId,
-          name: item.name.trim(),
-          type: 'single',
-          sku,
-          barcode: item.barcode || '',
-          brandId,
-          categoryId,
-          unitId,
-          image: 'https://images.unsplash.com/photo-1526170375885-4d8ecf77b99f?w=400&auto=format&fit=crop&q=80',
-          alertQuantity: item.alertQuantity || 5,
-          taxRate: item.taxRate !== undefined ? item.taxRate : 18,
-          purchasePrice: item.purchasePrice || 0,
-          profitMargin: item.profitMargin || 25,
-          sellingPrice: item.sellingPrice || 0,
-          locationStock: {
-            [targetLocId]: item.stockQuantity || 0,
-          },
-        };
+        if (options.duplicateStrategy === 'create_unique') {
+          let uniqueSku = `${sku}-${Math.floor(100 + Math.random() * 900)}`;
+          while (
+            currentProducts.some(
+              (p) => p.businessId === bizId && p.sku.toLowerCase() === uniqueSku.toLowerCase()
+            )
+          ) {
+            uniqueSku = `${sku}-${Math.floor(100 + Math.random() * 900)}`;
+          }
+          sku = uniqueSku;
+        }
+      }
 
-        currentProducts.push(newProduct);
-        inserted++;
-      });
+      const initialQty = shouldApplyStock ? incomingQty : 0;
+      totalUnitsImported += initialQty;
 
-      return {
-        ...prev,
-        categories: currentCategories,
-        brands: currentBrands,
-        units: currentUnits,
-        products: currentProducts,
+      const newProduct: Product = {
+        id: `prd-${baseTs}-${index}-${Math.floor(Math.random() * 1000)}`,
+        businessId: bizId,
+        name: resolvedName,
+        type: 'single',
+        sku,
+        barcode,
+        ...(brandId ? { brandId } : {}),
+        categoryId,
+        unitId,
+        image: 'https://images.unsplash.com/photo-1526170375885-4d8ecf77b99f?w=400&auto=format&fit=crop&q=80',
+        alertQuantity: item.alertQuantity || 5,
+        taxRate: item.taxRate !== undefined ? item.taxRate : 18,
+        purchasePrice: item.purchasePrice || 0,
+        profitMargin: item.profitMargin || 25,
+        sellingPrice: item.sellingPrice || 0,
+        locationStock: {
+          [targetLocId]: initialQty,
+        },
       };
+
+      currentProducts.push(newProduct);
+      inserted++;
     });
+
+    const nextState: ERPState = {
+      ...prev,
+      categories: currentCategories,
+      brands: currentBrands,
+      units: currentUnits,
+      products: currentProducts,
+    };
+
+    stateRef.current = nextState;
+    saveERPState(nextState);
+    markLocalDataModified();
+    setState(nextState);
 
     return {
       inserted,
@@ -1605,6 +1677,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       categoriesCreated,
       brandsCreated,
       unitsCreated,
+      totalUnitsImported,
     };
   };
 

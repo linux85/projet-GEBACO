@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Upload,
   FileSpreadsheet,
@@ -37,6 +37,22 @@ interface ProductImportModalProps {
 
 type ImportStep = 'upload' | 'mapping' | 'preview' | 'result';
 
+const EMPTY_MAPPING: ImportFieldMapping = {
+  name: '',
+  sku: '',
+  barcode: '',
+  category: '',
+  brand: '',
+  unit: '',
+  purchasePrice: '',
+  profitMargin: '',
+  sellingPrice: '',
+  taxRate: '',
+  stockQuantity: '',
+  alertQuantity: '',
+  description: '',
+};
+
 export const ProductImportModal: React.FC<ProductImportModalProps> = ({
   isOpen,
   onClose,
@@ -49,30 +65,33 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [fileHeaders, setFileHeaders] = useState<string[]>([]);
   const [rawRows, setRawRows] = useState<Record<string, any>[]>([]);
-  const [fieldMapping, setFieldMapping] = useState<ImportFieldMapping>({
-    name: '',
-    sku: '',
-    barcode: '',
-    category: '',
-    brand: '',
-    unit: '',
-    purchasePrice: '',
-    profitMargin: '',
-    sellingPrice: '',
-    taxRate: '',
-    stockQuantity: '',
-    alertQuantity: '',
-    description: '',
-  });
+  const [fieldMapping, setFieldMapping] = useState<ImportFieldMapping>(EMPTY_MAPPING);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   // Settings
-  const businessLocations = state.locations.filter((l) => l.businessId === currentBusiness.id);
-  const [targetLocationId, setTargetLocationId] = useState<string>(
-    state.currentLocationId !== 'all' && state.currentLocationId
-      ? state.currentLocationId
-      : businessLocations[0]?.id || 'all'
+  const businessLocations = useMemo(
+    () => state.locations.filter((l) => l.businessId === currentBusiness.id),
+    [state.locations, currentBusiness.id]
   );
+
+  const resolvePreferredLocationId = () => {
+    if (
+      state.currentLocationId &&
+      state.currentLocationId !== 'all' &&
+      businessLocations.some((l) => l.id === state.currentLocationId)
+    ) {
+      return state.currentLocationId;
+    }
+    return (
+      businessLocations.find((l) => l.isDefault)?.id ||
+      businessLocations[0]?.id ||
+      ''
+    );
+  };
+
+  const [targetLocationId, setTargetLocationId] = useState<string>(resolvePreferredLocationId);
   const [duplicateStrategy, setDuplicateStrategy] = useState<'update' | 'skip' | 'create_unique'>('update');
+  const [stockUpdateMode, setStockUpdateMode] = useState<'replace' | 'add'>('replace');
 
   // Preview & parsed data
   const [parsedRows, setParsedRows] = useState<ParsedImportRow[]>([]);
@@ -89,7 +108,42 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
     categoriesCreated: number;
     brandsCreated: number;
     unitsCreated: number;
+    totalUnitsImported: number;
   } | null>(null);
+
+  const resetAll = () => {
+    setCurrentStep('upload');
+    setSelectedFile(null);
+    setFileHeaders([]);
+    setRawRows([]);
+    setFieldMapping(EMPTY_MAPPING);
+    setParsedRows([]);
+    setPreviewFilter('all');
+    setPreviewSearch('');
+    setImportReport(null);
+    setErrorBanner(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  // Reset wizard cleanly each time the modal opens, and ensure targetLocationId belongs to active business
+  useEffect(() => {
+    if (isOpen) {
+      resetAll();
+      setTargetLocationId(resolvePreferredLocationId());
+    }
+  }, [isOpen, currentBusiness.id]);
+
+  useEffect(() => {
+    if (
+      isOpen &&
+      businessLocations.length > 0 &&
+      !businessLocations.some((l) => l.id === targetLocationId)
+    ) {
+      setTargetLocationId(resolvePreferredLocationId());
+    }
+  }, [isOpen, businessLocations, targetLocationId]);
 
   if (!isOpen) return null;
 
@@ -97,6 +151,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
   const handleFileChange = async (file: File) => {
     if (!file) return;
     setSelectedFile(file);
+    setErrorBanner(null);
     setIsProcessingFile(true);
 
     try {
@@ -115,13 +170,13 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
         parsedHeaders = res.headers;
         parsedDataRows = res.rows;
       } else {
-        alert('Format de fichier non pris en charge. Veuillez choisir un fichier .csv, .xlsx ou .xls.');
+        setErrorBanner('Format de fichier non pris en charge. Veuillez choisir un fichier .csv, .xlsx ou .xls.');
         setIsProcessingFile(false);
         return;
       }
 
       if (parsedHeaders.length === 0 || parsedDataRows.length === 0) {
-        alert('Le fichier sélectionné est vide ou ses colonnes ne sont pas lisibles.');
+        setErrorBanner('Le fichier sélectionné est vide ou ses colonnes ne sont pas lisibles.');
         setIsProcessingFile(false);
         return;
       }
@@ -136,8 +191,11 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
       setCurrentStep('mapping');
     } catch (err: any) {
       console.error('Erreur de lecture du fichier:', err);
-      alert(`Erreur lors de la lecture du fichier : ${err.message || 'Format invalide'}`);
+      setErrorBanner(`Erreur lors de la lecture du fichier : ${err.message || 'Format invalide'}`);
     } finally {
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
       setIsProcessingFile(false);
     }
   };
@@ -152,8 +210,11 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
 
   // Proceed from mapping to preview
   const handleProceedToPreview = () => {
-    if (!fieldMapping.name) {
-      alert('Veuillez au minimum sélectionner la colonne correspondant au "Nom du produit".');
+    setErrorBanner(null);
+    if (!fieldMapping.name && !fieldMapping.sku && !fieldMapping.barcode) {
+      setErrorBanner(
+        'Veuillez sélectionner au minimum la colonne "Nom du produit" (ou "SKU / Code-barres" pour mettre à jour le stock d’articles existants).'
+      );
       return;
     }
 
@@ -172,9 +233,10 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
 
   // Execute Import
   const handleExecuteImport = () => {
+    setErrorBanner(null);
     const validRowsToImport = parsedRows.filter((r) => r.isValid);
     if (validRowsToImport.length === 0) {
-      alert('Aucune ligne valide à importer.');
+      setErrorBanner('Aucune ligne valide à importer.');
       return;
     }
 
@@ -193,6 +255,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
         sellingPrice: r.mapped.sellingPrice,
         taxRate: r.mapped.taxRate,
         stockQuantity: r.mapped.stockQuantity,
+        hasStockValue: r.mapped.hasStockValue,
         alertQuantity: r.mapped.alertQuantity,
         description: r.mapped.description,
       }));
@@ -200,6 +263,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
       const report = bulkImportProducts(itemsToProcess, {
         targetLocationId,
         duplicateStrategy,
+        stockUpdateMode,
       });
 
       setImportReport(report);
@@ -207,7 +271,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
       if (onSuccess) onSuccess();
     } catch (err: any) {
       console.error('Erreur lors de l\'import:', err);
-      alert(`Une erreur est survenue lors de l'import : ${err.message}`);
+      setErrorBanner(`Une erreur est survenue lors de l'import : ${err.message || 'Erreur inconnue'}`);
     } finally {
       setIsImporting(false);
     }
@@ -245,15 +309,6 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
   const totalSellingValueCalculated = parsedRows
     .filter((r) => r.isValid)
     .reduce((sum, r) => sum + (r.mapped.stockQuantity || 0) * (r.mapped.sellingPrice || 0), 0);
-
-  const resetAll = () => {
-    setCurrentStep('upload');
-    setSelectedFile(null);
-    setFileHeaders([]);
-    setRawRows([]);
-    setParsedRows([]);
-    setImportReport(null);
-  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-sm p-4 overflow-y-auto">
@@ -380,6 +435,22 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
 
         {/* MODAL BODY (STEPS) */}
         <div className="p-6 overflow-y-auto flex-1 space-y-6">
+          {errorBanner && (
+            <div className="bg-rose-950/50 border border-rose-500/40 text-rose-200 px-4 py-3 rounded-xl text-xs flex items-start justify-between gap-3">
+              <div className="flex items-start space-x-2.5">
+                <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{errorBanner}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setErrorBanner(null)}
+                className="text-rose-300 hover:text-white shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {/* ================= STEP 1: UPLOAD & TEMPLATE ================= */}
           {currentStep === 'upload' && (
             <div className="space-y-6">
@@ -494,11 +565,11 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
           {currentStep === 'mapping' && (
             <div className="space-y-6">
               {/* File Info & Store Selector Banner */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-slate-950/60 p-4 rounded-2xl border border-slate-800">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 bg-slate-950/60 p-4 rounded-2xl border border-slate-800">
                 <div>
                   <label className="text-xs font-bold text-slate-300 block mb-1.5 flex items-center space-x-1.5">
                     <Store className="w-4 h-4 text-blue-400" />
-                    <span>Magasin / Dépôt cible pour le Stock Initial *</span>
+                    <span>Magasin / Dépôt cible pour le Stock *</span>
                   </label>
                   <select
                     value={targetLocationId}
@@ -512,7 +583,7 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
                     ))}
                   </select>
                   <p className="text-[10px] text-slate-400 mt-1">
-                    Les quantités de la colonne "Stock Initial" seront allouées à cet emplacement.
+                    Les quantités de la colonne stock seront affectées à cet emplacement.
                   </p>
                 </div>
 
@@ -526,12 +597,33 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
                     onChange={(e) => setDuplicateStrategy(e.target.value as any)}
                     className="w-full bg-slate-800 border border-slate-700 text-white rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                   >
-                    <option value="update">Mettre à jour le produit existant (Prix & Stock)</option>
-                    <option value="skip">Ignorer le produit (Conserver l'existant sans modification)</option>
-                    <option value="create_unique">Créer comme nouveau produit (Ajouter un suffixe au SKU)</option>
+                    <option value="update">Mettre à jour le produit existant (Prix &amp; Stock)</option>
+                    <option value="skip">Ignorer le produit (Conserver l&apos;existant)</option>
+                    <option value="create_unique">Créer comme nouveau produit (Suffixe SKU)</option>
                   </select>
                   <p className="text-[10px] text-slate-400 mt-1">
-                    Fichier chargé : <strong className="text-white">{selectedFile?.name}</strong> ({rawRows.length} lignes détectées)
+                    Fichier : <strong className="text-white">{selectedFile?.name}</strong> ({rawRows.length} ligne(s))
+                  </p>
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-slate-300 block mb-1.5 flex items-center space-x-1.5">
+                    <Layers className="w-4 h-4 text-emerald-400" />
+                    <span>Mode de mise à jour du stock</span>
+                  </label>
+                  <select
+                    value={stockUpdateMode}
+                    onChange={(e) => setStockUpdateMode(e.target.value as 'replace' | 'add')}
+                    disabled={duplicateStrategy !== 'update'}
+                    className="w-full bg-slate-800 border border-slate-700 text-white rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-emerald-500 focus:outline-none disabled:opacity-50"
+                  >
+                    <option value="replace">Remplacer le stock par la valeur importée</option>
+                    <option value="add">Ajouter (incrémenter) au stock existant</option>
+                  </select>
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    {stockUpdateMode === 'add'
+                      ? 'Ex: Stock actuel 10 + Import 5 = 15.'
+                      : 'Ex: Stock actuel remplacé par la quantité du fichier.'}
                   </p>
                 </div>
               </div>
@@ -1058,18 +1150,22 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
                 </div>
 
                 <div className="bg-slate-950/60 p-4 rounded-xl border border-slate-800 space-y-1">
+                  <span className="text-[10px] text-slate-400 uppercase font-bold">Unités de Stock Importées</span>
+                  <div className="text-xl font-bold text-emerald-400">
+                    {importReport.totalUnitsImported.toLocaleString('fr-FR')}
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/60 p-4 rounded-xl border border-slate-800 space-y-1">
                   <span className="text-[10px] text-slate-400 uppercase font-bold">Nouvelles Catégories</span>
                   <div className="text-base font-bold text-purple-400">+{importReport.categoriesCreated}</div>
                 </div>
 
                 <div className="bg-slate-950/60 p-4 rounded-xl border border-slate-800 space-y-1">
-                  <span className="text-[10px] text-slate-400 uppercase font-bold">Nouvelles Marques</span>
-                  <div className="text-base font-bold text-purple-400">+{importReport.brandsCreated}</div>
-                </div>
-
-                <div className="bg-slate-950/60 p-4 rounded-xl border border-slate-800 space-y-1">
-                  <span className="text-[10px] text-slate-400 uppercase font-bold">Nouvelles Unités</span>
-                  <div className="text-base font-bold text-purple-400">+{importReport.unitsCreated}</div>
+                  <span className="text-[10px] text-slate-400 uppercase font-bold">Nouvelles Marques / Unités</span>
+                  <div className="text-base font-bold text-purple-400">
+                    +{importReport.brandsCreated} / +{importReport.unitsCreated}
+                  </div>
                 </div>
               </div>
             </div>
@@ -1145,13 +1241,22 @@ export const ProductImportModal: React.FC<ProductImportModalProps> = ({
                 )}
               </>
             ) : (
-              <button
-                onClick={onClose}
-                className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center space-x-2 shadow-lg shadow-emerald-950/40 transition-all"
-              >
-                <span>Accéder au Catalogue Produit</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={resetAll}
+                  className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold transition-colors"
+                >
+                  Importer un autre fichier
+                </button>
+                <button
+                  onClick={onClose}
+                  className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center space-x-2 shadow-lg shadow-emerald-950/40 transition-all"
+                >
+                  <span>Accéder au Catalogue Produit</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
             )}
           </div>
         </div>

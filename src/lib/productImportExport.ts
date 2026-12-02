@@ -32,6 +32,7 @@ export interface ParsedImportRow {
     sellingPrice: number;
     taxRate: number;
     stockQuantity: number;
+    hasStockValue: boolean;
     alertQuantity: number;
     description: string;
   };
@@ -44,18 +45,42 @@ export interface ParsedImportRow {
 
 // Field aliases for smart auto-detection
 const FIELD_ALIASES: Record<keyof ImportFieldMapping, string[]> = {
-  name: ['nom', 'nom du produit', 'nom produit', 'libelle', 'libellé', 'designation', 'désignation', 'product', 'product name', 'article', 'description article', 'title'],
-  sku: ['sku', 'code', 'code article', 'code produit', 'reference', 'référence', 'ref', 'code_article', 'item_code', 'item code'],
+  name: ['nom', 'nom du produit', 'nom produit', 'libelle', 'libellé', 'designation', 'désignation', 'product', 'product name', 'article', 'description article', 'title', 'intitule', 'intitulé'],
+  sku: ['sku', 'sku reference', 'sku / reference', 'code', 'code article', 'code produit', 'reference', 'référence', 'ref', 'code_article', 'item_code', 'item code'],
   barcode: ['barcode', 'code-barres', 'code barres', 'code_barre', 'code barre', 'ean', 'ean13', 'ean-13', 'upc', 'gtin'],
-  category: ['categorie', 'catégorie', 'category', 'famille', 'rayon', 'sous-categorie', 'classification'],
-  brand: ['marque', 'brand', 'fabricant', 'constructeur', 'fournisseur', 'maker'],
+  category: ['categorie', 'catégorie', 'category', 'famille', 'rayon', 'classification'],
+  brand: ['marque', 'brand', 'fabricant', 'constructeur', 'maker'],
   unit: ['unite', 'unité', 'unit', 'mesure', 'uom', 'unite de mesure', 'unite_mesure', 'conditionnement'],
   purchasePrice: ['prix achat', 'prix d\'achat', 'prix d achat', 'prix_achat', 'cout', 'coût', 'cost', 'cost price', 'achat ht', 'prix achat ht', 'pa ht', 'prix revient'],
   profitMargin: ['marge', 'marge %', 'marge beneficiaire', 'marge bénéficiaire', 'profit margin', 'margin', 'taux marge', 'marge pct'],
   sellingPrice: ['prix vente', 'prix de vente', 'prix_vente', 'prix public', 'price', 'selling price', 'prix ttc', 'prix de vente ttc', 'pv ttc', 'tarif', 'pv'],
   taxRate: ['tva', 'taux tva', 'tax', 'tax rate', 'tva %', 'taxe', 'taux de tva', 'vat'],
-  stockQuantity: ['stock', 'quantite', 'quantité', 'stock initial', 'qte', 'qte stock', 'qty', 'quantity', 'stock_initial', 'inventaire', 'stock dispo'],
-  alertQuantity: ['alerte', 'seuil alerte', 'stock min', 'min stock', 'seuil', 'seuil réappro', 'alert_quantity', 'stock securite'],
+  stockQuantity: [
+    'stock actuel',
+    'stock initial',
+    'stock disponible',
+    'stock physique',
+    'stock magasin',
+    'nouveau stock',
+    'quantite stock',
+    'quantite en stock',
+    'quantité stock',
+    'quantité en stock',
+    'qte stock',
+    'qté stock',
+    'stock_actuel',
+    'stock_initial',
+    'stock dispo',
+    'current stock',
+    'stock',
+    'quantite',
+    'quantité',
+    'qte',
+    'qty',
+    'quantity',
+    'inventaire',
+  ],
+  alertQuantity: ['seuil alerte', 'alerte', 'stock min', 'min stock', 'seuil', 'seuil reappro', 'seuil réappro', 'alert_quantity', 'stock securite'],
   description: ['description', 'notes', 'remarques', 'details', 'détails', 'commentaire', 'caracteristiques'],
 };
 
@@ -71,6 +96,30 @@ export function normalizeHeaderKey(key: string): string {
     .replace(/[^a-z0-9]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function normalizeHeaderWithoutUnitSuffix(key: string): string {
+  // Strip parenthetical currency / unit hints e.g. "Prix Achat HT (FCFA)" -> "Prix Achat HT"
+  return normalizeHeaderKey(key.replace(/\([^)]*\)/g, ' '));
+}
+
+function isExcludedPartialHeader(field: keyof ImportFieldMapping, normalizedHeader: string): boolean {
+  if (field === 'stockQuantity') {
+    return (
+      normalizedHeader.includes('valeur') ||
+      normalizedHeader.includes('statut') ||
+      normalizedHeader.includes('seuil') ||
+      normalizedHeader.includes('alerte') ||
+      normalizedHeader.includes('min')
+    );
+  }
+  if (field === 'purchasePrice' || field === 'sellingPrice' || field === 'profitMargin') {
+    return normalizedHeader.includes('valeur stock') || normalizedHeader.includes('marge brute potentielle');
+  }
+  if (field === 'category') {
+    return normalizedHeader.includes('sous categorie');
+  }
+  return false;
 }
 
 /**
@@ -96,40 +145,96 @@ export function autoDetectMapping(headers: string[]): ImportFieldMapping {
   const normalizedHeaders = headers.map((h) => ({
     original: h,
     normalized: normalizeHeaderKey(h),
+    withoutUnit: normalizeHeaderWithoutUnitSuffix(h),
   }));
 
+  const usedHeaders = new Set<string>();
+
+  // Pass 1: exact match (including stripping currency/unit suffix in parentheses)
   for (const [field, aliases] of Object.entries(FIELD_ALIASES) as [keyof ImportFieldMapping, string[]][]) {
-    for (const { original, normalized } of normalizedHeaders) {
-      if (mapping[field]) continue; // already mapped
-
-      const isExactMatch = aliases.some((alias) => {
-        const normAlias = normalizeHeaderKey(alias);
-        return normalized === normAlias;
-      });
-
-      if (isExactMatch) {
-        mapping[field] = original;
+    for (const alias of aliases) {
+      const normAlias = normalizeHeaderKey(alias);
+      const found = normalizedHeaders.find(
+        (h) =>
+          !usedHeaders.has(h.original) &&
+          (h.normalized === normAlias || h.withoutUnit === normAlias)
+      );
+      if (found) {
+        mapping[field] = found.original;
+        usedHeaders.add(found.original);
         break;
       }
     }
+  }
 
-    // Partial fuzzy match if no exact match
-    if (!mapping[field]) {
-      for (const { original, normalized } of normalizedHeaders) {
-        const isPartialMatch = aliases.some((alias) => {
-          const normAlias = normalizeHeaderKey(alias);
-          return normalized.includes(normAlias) || normAlias.includes(normalized);
-        });
+  // Pass 2: safe partial match for remaining unmapped fields
+  for (const [field, aliases] of Object.entries(FIELD_ALIASES) as [keyof ImportFieldMapping, string[]][]) {
+    if (mapping[field]) continue;
 
-        if (isPartialMatch) {
-          mapping[field] = original;
-          break;
-        }
+    for (const alias of aliases) {
+      const normAlias = normalizeHeaderKey(alias);
+      if (normAlias.length < 3) continue;
+
+      const found = normalizedHeaders.find((h) => {
+        if (usedHeaders.has(h.original)) return false;
+        if (h.withoutUnit.length < 2) return false;
+        if (isExcludedPartialHeader(field, h.withoutUnit)) return false;
+        return h.withoutUnit.includes(normAlias) || normAlias.includes(h.withoutUnit);
+      });
+
+      if (found) {
+        mapping[field] = found.original;
+        usedHeaders.add(found.original);
+        break;
       }
     }
   }
 
   return mapping;
+}
+
+function buildUniqueHeadersWithIndices(rawHeaders: string[]): { header: string; colIndex: number }[] {
+  const result: { header: string; colIndex: number }[] = [];
+  const counts = new Map<string, number>();
+
+  rawHeaders.forEach((raw, colIndex) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const seen = counts.get(trimmed) || 0;
+    counts.set(trimmed, seen + 1);
+    const header = seen === 0 ? trimmed : `${trimmed} (${seen + 1})`;
+    result.push({ header, colIndex });
+  });
+
+  return result;
+}
+
+function detectDelimiterFromSample(line: string): string {
+  const countCharOutsideQuotes = (target: string): number => {
+    let count = 0;
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+      } else if (ch === target && !inQuotes) {
+        count++;
+      }
+    }
+    return count;
+  };
+
+  const semicolonCount = countCharOutsideQuotes(';');
+  const commaCount = countCharOutsideQuotes(',');
+  const tabCount = countCharOutsideQuotes('\t');
+
+  if (semicolonCount >= commaCount && semicolonCount >= tabCount && semicolonCount > 0) {
+    return ';';
+  }
+  if (tabCount > commaCount && tabCount > semicolonCount) {
+    return '\t';
+  }
+  return ',';
 }
 
 /**
@@ -142,18 +247,10 @@ export function parseCSVRaw(csvText: string): { headers: string[]; rows: Record<
     cleanText = cleanText.slice(1);
   }
 
-  // Detect delimiter
-  const firstLine = cleanText.split(/\r\n|\n|\r/)[0] || '';
-  let delimiter = ',';
-  const semicolonCount = (firstLine.match(/;/g) || []).length;
-  const commaCount = (firstLine.match(/,/g) || []).length;
-  const tabCount = (firstLine.match(/\t/g) || []).length;
-
-  if (semicolonCount >= commaCount && semicolonCount >= tabCount && semicolonCount > 0) {
-    delimiter = ';';
-  } else if (tabCount > commaCount && tabCount > semicolonCount) {
-    delimiter = '\t';
-  }
+  // Detect delimiter from first non-empty line
+  const rawLines = cleanText.split(/\r\n|\n|\r/);
+  const firstNonEmptyLine = rawLines.find((l) => l.trim().length > 0) || '';
+  const delimiter = detectDelimiterFromSample(firstNonEmptyLine);
 
   // Robust line/cell parsing with quotes
   const lines: string[][] = [];
@@ -201,18 +298,26 @@ export function parseCSVRaw(csvText: string): { headers: string[]; rows: Record<
     return { headers: [], rows: [] };
   }
 
-  const rawHeaders = lines[0].map((h) => h.trim());
-  const headers = rawHeaders.filter((h) => h.length > 0);
+  // Preserve original column indices even if there are blank columns in the header row
+  const indexedHeaders = buildUniqueHeadersWithIndices(lines[0]);
+  if (indexedHeaders.length === 0) {
+    return { headers: [], rows: [] };
+  }
+  const headers = indexedHeaders.map((h) => h.header);
 
   const rows: Record<string, any>[] = [];
   for (let r = 1; r < lines.length; r++) {
     const line = lines[r];
     const rowObj: Record<string, any> = {};
-    for (let c = 0; c < headers.length; c++) {
-      const headerName = headers[c];
-      rowObj[headerName] = line[c] !== undefined ? line[c] : '';
+    let hasValue = false;
+    for (const { header, colIndex } of indexedHeaders) {
+      const val = line[colIndex] !== undefined ? line[colIndex] : '';
+      if (val !== '') hasValue = true;
+      rowObj[header] = val;
     }
-    rows.push(rowObj);
+    if (hasValue) {
+      rows.push(rowObj);
+    }
   }
 
   return { headers, rows };
@@ -231,25 +336,32 @@ export function parseExcelRaw(data: ArrayBuffer): { headers: string[]; rows: Rec
   const worksheet = workbook.Sheets[sheetName];
   const jsonData: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
 
-  if (jsonData.length === 0) {
+  // Find first non-empty row to act as header row
+  const headerRowIndex = jsonData.findIndex(
+    (row) => Array.isArray(row) && row.some((cell) => String(cell ?? '').trim().length > 0)
+  );
+  if (headerRowIndex === -1) {
     return { headers: [], rows: [] };
   }
 
-  const rawHeaders = (jsonData[0] || []).map((h: any) => String(h || '').trim());
-  const headers = rawHeaders.filter((h) => h.length > 0);
+  const rawHeaders = (jsonData[headerRowIndex] || []).map((h: any) => String(h ?? '').trim());
+  const indexedHeaders = buildUniqueHeadersWithIndices(rawHeaders);
+  if (indexedHeaders.length === 0) {
+    return { headers: [], rows: [] };
+  }
+  const headers = indexedHeaders.map((h) => h.header);
 
   const rows: Record<string, any>[] = [];
-  for (let r = 1; r < jsonData.length; r++) {
+  for (let r = headerRowIndex + 1; r < jsonData.length; r++) {
     const line = jsonData[r] || [];
     const rowObj: Record<string, any> = {};
     let hasValue = false;
-    for (let c = 0; c < headers.length; c++) {
-      const headerName = headers[c];
-      const val = line[c] !== undefined ? line[c] : '';
+    for (const { header, colIndex } of indexedHeaders) {
+      const val = line[colIndex] !== undefined ? line[colIndex] : '';
       if (val !== '' && val !== null && val !== undefined) {
         hasValue = true;
       }
-      rowObj[headerName] = val;
+      rowObj[header] = val;
     }
     if (hasValue) {
       rows.push(rowObj);
@@ -266,22 +378,26 @@ export function parseCleanNumber(val: any, defaultVal: number = 0): number {
   if (val === null || val === undefined || val === '') return defaultVal;
   if (typeof val === 'number') return isNaN(val) ? defaultVal : val;
 
-  const str = String(val)
-    .replace(/[^\d.,-]/g, '') // remove currency signs, spaces
-    .replace(/\s+/g, '')
+  let str = String(val)
+    .replace(/[\u00A0\u202F\s]/g, '')
+    .replace(/[^\d.,-]/g, '')
     .trim();
 
-  if (!str) return defaultVal;
+  // Keep only a leading minus sign if present
+  if (str.includes('-')) {
+    const isNegative = str.startsWith('-');
+    str = (isNegative ? '-' : '') + str.replace(/-/g, '');
+  }
+
+  if (!str || str === '-') return defaultVal;
 
   // If contains comma and dot, e.g. 1,500.50 or 1.500,50
   if (str.includes(',') && str.includes('.')) {
     if (str.lastIndexOf(',') > str.lastIndexOf('.')) {
-      // 1.500,50 -> 1500.50
       const clean = str.replace(/\./g, '').replace(',', '.');
       const num = parseFloat(clean);
       return isNaN(num) ? defaultVal : num;
     } else {
-      // 1,500.50 -> 1500.50
       const clean = str.replace(/,/g, '');
       const num = parseFloat(clean);
       return isNaN(num) ? defaultVal : num;
@@ -299,6 +415,33 @@ export function parseCleanNumber(val: any, defaultVal: number = 0): number {
   return isNaN(num) ? defaultVal : num;
 }
 
+function findExistingProductMatch(
+  existingProducts: Product[],
+  sku: string,
+  barcode: string
+): Product | undefined {
+  const normSku = sku.trim().toLowerCase();
+  if (normSku) {
+    const direct = existingProducts.find((p) => p.sku.toLowerCase() === normSku);
+    if (direct) return direct;
+
+    // Also match exported variation SKUs (${p.sku}${v.skuSuffix})
+    const byVariation = existingProducts.find(
+      (p) =>
+        p.type === 'variable' &&
+        Array.isArray(p.variations) &&
+        p.variations.some((v) => `${p.sku}${v.skuSuffix || ''}`.toLowerCase() === normSku)
+    );
+    if (byVariation) return byVariation;
+  }
+
+  const normBarcode = barcode.trim().toLowerCase();
+  if (normBarcode) {
+    return existingProducts.find((p) => (p.barcode || '').toLowerCase() === normBarcode);
+  }
+  return undefined;
+}
+
 /**
  * Process and validate rows using the field mapping and business existing data
  */
@@ -310,42 +453,80 @@ export function processAndValidateRows(
   defaultTaxRate: number = 18
 ): ParsedImportRow[] {
   const seenSkusInFile = new Set<string>();
+  const hasStockColumn = Boolean(mapping.stockQuantity);
 
   return rawRows.map((raw, index) => {
     const errors: string[] = [];
     const warnings: string[] = [];
 
-    const rawName = mapping.name ? String(raw[mapping.name] || '').trim() : '';
-    let rawSku = mapping.sku ? String(raw[mapping.sku] || '').trim() : '';
-    const rawBarcode = mapping.barcode ? String(raw[mapping.barcode] || '').trim() : '';
-    const rawCategory = mapping.category ? String(raw[mapping.category] || '').trim() : '';
-    const rawBrand = mapping.brand ? String(raw[mapping.brand] || '').trim() : '';
-    const rawUnit = mapping.unit ? String(raw[mapping.unit] || '').trim() : '';
-    const rawDesc = mapping.description ? String(raw[mapping.description] || '').trim() : '';
+    let rawName = mapping.name ? String(raw[mapping.name] ?? '').trim() : '';
+    let rawSku = mapping.sku ? String(raw[mapping.sku] ?? '').trim() : '';
+    const rawBarcode = mapping.barcode ? String(raw[mapping.barcode] ?? '').trim() : '';
+    const rawCategory = mapping.category ? String(raw[mapping.category] ?? '').trim() : '';
+    const rawBrand = mapping.brand ? String(raw[mapping.brand] ?? '').trim() : '';
+    const rawUnit = mapping.unit ? String(raw[mapping.unit] ?? '').trim() : '';
+    const rawDesc = mapping.description ? String(raw[mapping.description] ?? '').trim() : '';
+
+    // Check existing product by SKU (including variation SKU) or barcode
+    const existingMatch = findExistingProductMatch(existingProducts, rawSku, rawBarcode);
+    if (!rawSku && existingMatch) {
+      rawSku = existingMatch.sku;
+    }
+    if (!rawName && existingMatch) {
+      rawName = existingMatch.name;
+    }
 
     // Numeric fields
-    const purchasePrice = parseCleanNumber(mapping.purchasePrice ? raw[mapping.purchasePrice] : null, 0);
-    let profitMargin = parseCleanNumber(mapping.profitMargin ? raw[mapping.profitMargin] : null, defaultProfitMargin);
-    let sellingPrice = parseCleanNumber(mapping.sellingPrice ? raw[mapping.sellingPrice] : null, 0);
-    const taxRate = parseCleanNumber(mapping.taxRate ? raw[mapping.taxRate] : null, defaultTaxRate);
-    const stockQuantity = Math.max(0, parseCleanNumber(mapping.stockQuantity ? raw[mapping.stockQuantity] : null, 0));
-    const alertQuantity = Math.max(0, parseCleanNumber(mapping.alertQuantity ? raw[mapping.alertQuantity] : null, 5));
+    const purchasePrice = parseCleanNumber(
+      mapping.purchasePrice ? raw[mapping.purchasePrice] : null,
+      existingMatch ? existingMatch.purchasePrice : 0
+    );
+    let profitMargin = parseCleanNumber(
+      mapping.profitMargin ? raw[mapping.profitMargin] : null,
+      existingMatch ? existingMatch.profitMargin : defaultProfitMargin
+    );
+    let sellingPrice = parseCleanNumber(
+      mapping.sellingPrice ? raw[mapping.sellingPrice] : null,
+      existingMatch ? existingMatch.sellingPrice : 0
+    );
+    const taxRate = parseCleanNumber(
+      mapping.taxRate ? raw[mapping.taxRate] : null,
+      existingMatch ? existingMatch.taxRate : defaultTaxRate
+    );
+
+    const rawStockCell = hasStockColumn ? raw[mapping.stockQuantity] : undefined;
+    const hasStockValue =
+      hasStockColumn &&
+      rawStockCell !== undefined &&
+      rawStockCell !== null &&
+      String(rawStockCell).trim() !== '';
+    const rawStockParsed = hasStockValue ? parseCleanNumber(rawStockCell, NaN) : 0;
+    const stockQuantity = Number.isNaN(rawStockParsed) ? 0 : Math.max(0, rawStockParsed);
+
+    if (hasStockValue && (Number.isNaN(rawStockParsed) || rawStockParsed < 0)) {
+      errors.push('La quantité de stock doit être un nombre positif ou nul.');
+    }
+
+    const alertQuantity = Math.max(
+      0,
+      parseCleanNumber(
+        mapping.alertQuantity ? raw[mapping.alertQuantity] : null,
+        existingMatch ? existingMatch.alertQuantity : 5
+      )
+    );
 
     // Validations
     if (!rawName) {
-      errors.push('Le nom du produit est obligatoire.');
+      errors.push('Le nom du produit est obligatoire (ou fournissez un SKU existant).');
     }
 
     if (!rawSku) {
-      // Auto-generate SKU
+      // Auto-generate deterministic unique SKU per row
       rawSku = `PRD-IMP-${Date.now().toString().slice(-5)}-${index + 1}`;
       warnings.push(`SKU auto-généré : ${rawSku}`);
     }
 
-    // Check duplicate in existing system
-    const isExistingInDb = existingProducts.some(
-      (p) => p.sku.toLowerCase() === rawSku.toLowerCase()
-    );
+    const isExistingInDb = Boolean(existingMatch);
 
     // Check duplicate inside this file
     if (seenSkusInFile.has(rawSku.toLowerCase())) {
@@ -355,19 +536,16 @@ export function processAndValidateRows(
     }
 
     if (isExistingInDb) {
-      warnings.push(`SKU existant déjà en base de données (${rawSku}).`);
+      warnings.push(`SKU existant en base (${rawSku}) : stock/prix mis à jour selon stratégie.`);
     }
 
     // Price auto-calculation logic
     if (sellingPrice <= 0 && purchasePrice > 0) {
       sellingPrice = Math.round(purchasePrice * (1 + profitMargin / 100) * (1 + taxRate / 100));
       warnings.push(`Prix de vente calculé automatiquement : ${sellingPrice.toLocaleString()}`);
-    } else if (purchasePrice > 0 && sellingPrice > 0 && profitMargin === defaultProfitMargin) {
-      // Re-calculate margin if both prices are provided
+    } else if (purchasePrice > 0 && sellingPrice > 0 && profitMargin === defaultProfitMargin && !mapping.profitMargin) {
       const preTaxSelling = sellingPrice / (1 + taxRate / 100);
-      if (purchasePrice > 0) {
-        profitMargin = Math.round(((preTaxSelling - purchasePrice) / purchasePrice) * 100 * 10) / 10;
-      }
+      profitMargin = Math.round(((preTaxSelling - purchasePrice) / purchasePrice) * 100 * 10) / 10;
     }
 
     if (purchasePrice < 0) {
@@ -385,13 +563,14 @@ export function processAndValidateRows(
         sku: rawSku,
         barcode: rawBarcode,
         categoryName: rawCategory || 'Général',
-        brandName: rawBrand || '',
+        brandName: rawBrand === '-' ? '' : rawBrand,
         unitShortName: rawUnit || 'pcs',
         purchasePrice,
         profitMargin,
         sellingPrice,
         taxRate,
         stockQuantity,
+        hasStockValue,
         alertQuantity,
         description: rawDesc,
       },
