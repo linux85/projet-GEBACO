@@ -144,6 +144,11 @@ export async function saveERPStateToCloud(
   const path = `${CLOUD_STATE_COLLECTION}/${CLOUD_STATE_DOC_ID}`;
 
   try {
+    await auth.authStateReady().catch(() => {});
+    if (!auth.currentUser) {
+      return false;
+    }
+
     // Only serialize shared business domain entities, NEVER local auth or current user session
     const sharedData: ERPSharedData =
       'isAuthenticated' in state ? extractSharedERPData(state as ERPState) : (state as ERPSharedData);
@@ -167,7 +172,9 @@ export async function saveERPStateToCloud(
     );
     return true;
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    if (auth.currentUser) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
     return false;
   }
 }
@@ -180,6 +187,11 @@ export async function loadERPStateFromCloudDetailed(): Promise<CloudStateLoadRes
   const path = `${CLOUD_STATE_COLLECTION}/${CLOUD_STATE_DOC_ID}`;
 
   try {
+    await auth.authStateReady().catch(() => {});
+    if (!auth.currentUser) {
+      return { status: 'error', data: null };
+    }
+
     const snap = await getDoc(docRef);
     if (snap.exists()) {
       const data = snap.data();
@@ -195,7 +207,9 @@ export async function loadERPStateFromCloudDetailed(): Promise<CloudStateLoadRes
     }
     return { status: 'missing', data: null };
   } catch (err) {
-    handleFirestoreError(err, OperationType.GET, path);
+    if (auth.currentUser) {
+      handleFirestoreError(err, OperationType.GET, path);
+    }
     return { status: 'error', data: null };
   }
 }
@@ -215,6 +229,10 @@ export function subscribeToERPStateCloud(
   onUpdate: (data: ERPSharedData, updatedAt?: string) => void,
   onError?: (err: any) => void
 ): () => void {
+  if (!auth.currentUser) {
+    return () => {};
+  }
+
   const docRef = doc(db, CLOUD_STATE_COLLECTION, CLOUD_STATE_DOC_ID);
   const path = `${CLOUD_STATE_COLLECTION}/${CLOUD_STATE_DOC_ID}`;
 
@@ -237,7 +255,10 @@ export function subscribeToERPStateCloud(
       }
     },
     (error) => {
-      handleFirestoreError(error, OperationType.GET, path);
+      // Ignore permission errors triggered during sign-out teardown when auth.currentUser becomes null
+      if (auth.currentUser) {
+        handleFirestoreError(error, OperationType.GET, path);
+      }
       if (onError) onError(error);
     }
   );

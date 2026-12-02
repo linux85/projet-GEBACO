@@ -252,6 +252,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const lastSavedSharedJsonRef = useRef<string>(JSON.stringify(extractSharedERPData(state)));
   const pendingCloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingLogoutFlushRef = useRef<Promise<void> | null>(null);
+  const cloudSnapshotUnsubRef = useRef<(() => void) | null>(null);
   const isInitialCloudLoadDone = useRef(false);
   const isSyncingFromCloud = useRef(false);
 
@@ -322,8 +323,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
-      // Firestore rules require an authenticated Firebase session
-      if (!firebaseAuthUid) {
+      await auth.authStateReady().catch(() => {});
+      if (cancelled) return;
+
+      // Firestore rules require an active authenticated Firebase client session (auth.currentUser)
+      if (!firebaseAuthUid || !auth.currentUser || auth.currentUser.uid !== firebaseAuthUid) {
         return;
       }
 
@@ -417,7 +421,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!cancelled) isInitialCloudLoadDone.current = true;
       }
 
-      if (cancelled) return;
+      if (cancelled || !auth.currentUser) return;
 
       // Real-time listener for multi-device / multi-tab live sync
       unsubscribeSnapshot = subscribeToERPStateCloud((incomingData, incomingUpdatedAt) => {
@@ -467,13 +471,19 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setCloudSyncStatus('synced');
         }
       });
+      cloudSnapshotUnsubRef.current = unsubscribeSnapshot;
     }
 
     initCloudSync();
 
     return () => {
       cancelled = true;
-      if (unsubscribeSnapshot) unsubscribeSnapshot();
+      if (unsubscribeSnapshot) {
+        unsubscribeSnapshot();
+        if (cloudSnapshotUnsubRef.current === unsubscribeSnapshot) {
+          cloudSnapshotUnsubRef.current = null;
+        }
+      }
     };
   }, [firebaseAuthUid]);
 
@@ -793,8 +803,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setLogoutReason(null);
 
     const resolvedUid = profile.uid || auth.currentUser?.uid || sessionRes.firebaseUid;
-    if (resolvedUid) {
-      setFirebaseAuthUid(resolvedUid);
+    if (auth.currentUser?.uid) {
+      setFirebaseAuthUid(auth.currentUser.uid);
     }
 
     const isAdminAccount = isFirebaseAdminAccount({
@@ -934,8 +944,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           // Local server-only account without Firebase Auth record
         }
       }
-      if (resolvedFbUid) {
-        setFirebaseAuthUid(resolvedFbUid);
+      if (auth.currentUser?.uid) {
+        setFirebaseAuthUid(auth.currentUser.uid);
       }
 
       const isAdminAccount = isFirebaseAdminAccount({
@@ -1114,6 +1124,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         // Pending flag stays in localStorage so next login pushes local changes
       } finally {
         if (getFirebaseAuthEpoch() === logoutEpoch) {
+          if (cloudSnapshotUnsubRef.current) {
+            cloudSnapshotUnsubRef.current();
+            cloudSnapshotUnsubRef.current = null;
+          }
+          setFirebaseAuthUid(null);
           try {
             await firebaseSignOut(auth);
           } catch {}
