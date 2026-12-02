@@ -157,6 +157,39 @@ interface ERPContextType {
   recordPurchase: (purchase: Omit<Purchase, 'id'>) => void;
   updatePurchase: (purchase: Purchase) => void;
   deletePurchase: (id: string) => void;
+  bulkImportPurchases: (
+    orders: {
+      referenceNo: string;
+      purchaseDate: string;
+      paymentDueDate: string;
+      supplierName: string;
+      locationId: string;
+      status: Purchase['status'];
+      discountAmount: number;
+      taxAmount: number;
+      paidAmount?: number;
+      notes?: string;
+      items: {
+        productSku: string;
+        productName: string;
+        quantity: number;
+        unitPrice: number;
+      }[];
+    }[],
+    options: {
+      duplicateStrategy: 'skip' | 'create_unique' | 'overwrite';
+      autoCreateMissingProducts: boolean;
+      updateProductPurchasePrice: boolean;
+    }
+  ) => {
+    created: number;
+    updated: number;
+    skipped: number;
+    itemsImported: number;
+    productsCreated: number;
+    suppliersCreated: number;
+    totalAmount: number;
+  };
   recordSale: (sale: Omit<Sale, 'id'>) => void;
   updateSale: (sale: Sale) => void;
   deleteSale: (id: string) => void;
@@ -1838,6 +1871,280 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
+  const bulkImportPurchases: ERPContextType['bulkImportPurchases'] = (orders, options) => {
+    const snap = stateRef.current;
+    const bizId = snap.currentBusinessId || currentBusiness.id;
+    const defaultProfitMargin = currentBusiness.defaultProfitMargin || 25;
+    const defaultUnitId =
+      snap.units.find((u) => u.businessId === bizId)?.id || snap.units[0]?.id || 'unit-pcs';
+    const fallbackLocationId =
+      snap.locations.find((l) => l.businessId === bizId)?.id || 'loc-1';
+
+    const nextContacts = snap.contacts.map((c) => ({ ...c }));
+    const nextProducts = snap.products.map((p) => ({
+      ...p,
+      locationStock: { ...(p.locationStock || {}) },
+    }));
+    const nextPurchases = [...snap.purchases];
+
+    let created = 0;
+    let updated = 0;
+    let skipped = 0;
+    let itemsImported = 0;
+    let productsCreated = 0;
+    let suppliersCreated = 0;
+    let totalAmount = 0;
+    const baseTs = Date.now();
+
+    const findOrCreateSupplier = (rawName: string): Contact => {
+      const name = rawName.trim() || 'Fournisseur Divers';
+      const lower = name.toLowerCase();
+      const existing = nextContacts.find(
+        (c) =>
+          c.businessId === bizId &&
+          (c.type === 'supplier' || c.type === 'both') &&
+          (c.name.trim().toLowerCase() === lower ||
+            (c.companyName && c.companyName.trim().toLowerCase() === lower))
+      );
+      if (existing) return existing;
+
+      const newSupplier: Contact = {
+        id: `cnt-sup-${baseTs}-${suppliersCreated}-${Math.floor(Math.random() * 1000)}`,
+        businessId: bizId,
+        type: 'supplier',
+        name,
+        companyName: name,
+        phone: '',
+        paymentTermsDays: 30,
+        currentBalance: 0,
+      };
+      nextContacts.push(newSupplier);
+      suppliersCreated++;
+      return newSupplier;
+    };
+
+    const findOrCreateProduct = (
+      skuInput: string,
+      nameInput: string,
+      unitPrice: number,
+      orderIdx: number,
+      itemIdx: number
+    ): Product | null => {
+      const cleanSku = skuInput.trim();
+      const cleanName = nameInput.trim();
+
+      const existing = nextProducts.find(
+        (p) =>
+          p.businessId === bizId &&
+          ((cleanSku && p.sku.trim().toLowerCase() === cleanSku.toLowerCase()) ||
+            (cleanName && p.name.trim().toLowerCase() === cleanName.toLowerCase()))
+      );
+
+      if (existing) {
+        if (options.updateProductPurchasePrice && unitPrice > 0) {
+          existing.purchasePrice = unitPrice;
+        }
+        return existing;
+      }
+
+      if (!options.autoCreateMissingProducts) {
+        return null;
+      }
+
+      const generatedSku =
+        cleanSku || `PRD-${String(baseTs).slice(-5)}-${orderIdx + 1}-${itemIdx + 1}`;
+      const sellingPrice =
+        unitPrice > 0 ? Math.round(unitPrice * (1 + defaultProfitMargin / 100)) : 0;
+
+      const createdProduct: Product = {
+        id: `prd-${baseTs}-${orderIdx}-${itemIdx}-${Math.floor(Math.random() * 1000)}`,
+        businessId: bizId,
+        name: cleanName || generatedSku,
+        type: 'single',
+        sku: generatedSku,
+        unitId: defaultUnitId,
+        alertQuantity: 5,
+        taxRate: 18,
+        purchasePrice: Math.max(0, unitPrice),
+        profitMargin: defaultProfitMargin,
+        sellingPrice,
+        locationStock: {},
+      };
+      nextProducts.push(createdProduct);
+      productsCreated++;
+      return createdProduct;
+    };
+
+    orders.forEach((order, orderIdx) => {
+      const validLocationId =
+        snap.locations.some((l) => l.businessId === bizId && l.id === order.locationId)
+          ? order.locationId
+          : fallbackLocationId;
+
+      let refNo = (order.referenceNo || '').trim() || `ACH-CSV-${baseTs}-${orderIdx + 1}`;
+      const existingPurchaseIndex = nextPurchases.findIndex(
+        (p) =>
+          p.businessId === bizId &&
+          p.referenceNo.trim().toLowerCase() === refNo.toLowerCase()
+      );
+
+      if (existingPurchaseIndex >= 0) {
+        if (options.duplicateStrategy === 'skip') {
+          skipped++;
+          return;
+        }
+        if (options.duplicateStrategy === 'create_unique') {
+          refNo = `${refNo}-IMP-${Math.floor(100 + Math.random() * 900)}`;
+        }
+      }
+
+      const resolvedItems: Purchase['items'] = [];
+      order.items.forEach((rawItem, itemIdx) => {
+        if (rawItem.quantity <= 0) return;
+        const prod = findOrCreateProduct(
+          rawItem.productSku,
+          rawItem.productName,
+          rawItem.unitPrice,
+          orderIdx,
+          itemIdx
+        );
+        if (!prod) return;
+        const unitPrice =
+          rawItem.unitPrice >= 0 ? rawItem.unitPrice : prod.purchasePrice || 0;
+        resolvedItems.push({
+          productId: prod.id,
+          productName: prod.name,
+          unitPrice,
+          quantity: rawItem.quantity,
+          subtotal: rawItem.quantity * unitPrice,
+        });
+      });
+
+      if (resolvedItems.length === 0) {
+        skipped++;
+        return;
+      }
+
+      const supplier = findOrCreateSupplier(order.supplierName);
+      const itemsSubtotal = resolvedItems.reduce((acc, it) => acc + it.subtotal, 0);
+      const discountAmount = Math.max(0, order.discountAmount || 0);
+      const taxAmount = Math.max(0, order.taxAmount || 0);
+      const grandTotal = Math.max(0, itemsSubtotal + taxAmount - discountAmount);
+      const paidAmount =
+        order.paidAmount !== undefined
+          ? Math.min(grandTotal, Math.max(0, order.paidAmount))
+          : 0;
+      const dueAmount = Math.max(0, grandTotal - paidAmount);
+      const paymentStatus: Purchase['paymentStatus'] =
+        dueAmount <= 0 ? 'paid' : paidAmount > 0 ? 'partial' : 'due';
+
+      // If overwriting existing purchase, revert its previous supplier balance & received stock first
+      if (existingPurchaseIndex >= 0 && options.duplicateStrategy === 'overwrite') {
+        const oldPurchase = nextPurchases[existingPurchaseIndex];
+        const oldSupplier = nextContacts.find((c) => c.id === oldPurchase.supplierId);
+        if (oldSupplier) {
+          oldSupplier.currentBalance += oldPurchase.dueAmount;
+        }
+        if (oldPurchase.status === 'received') {
+          oldPurchase.items.forEach((oldItem) => {
+            const p = nextProducts.find((prd) => prd.id === oldItem.productId);
+            if (p) {
+              const cur = p.locationStock[oldPurchase.locationId] ?? 0;
+              p.locationStock[oldPurchase.locationId] = Math.max(0, cur - oldItem.quantity);
+            }
+          });
+        }
+
+        const overwritten: Purchase = {
+          ...oldPurchase,
+          locationId: validLocationId,
+          supplierId: supplier.id,
+          referenceNo: refNo,
+          purchaseDate: order.purchaseDate,
+          paymentDueDate: order.paymentDueDate,
+          status: order.status,
+          paymentStatus,
+          items: resolvedItems,
+          discountAmount,
+          taxAmount,
+          totalAmount: grandTotal,
+          paidAmount,
+          dueAmount,
+          notes: order.notes || oldPurchase.notes,
+        };
+
+        supplier.currentBalance -= dueAmount;
+        if (overwritten.status === 'received') {
+          resolvedItems.forEach((it) => {
+            const p = nextProducts.find((prd) => prd.id === it.productId);
+            if (p) {
+              const cur = p.locationStock[validLocationId] ?? 0;
+              p.locationStock[validLocationId] = cur + it.quantity;
+            }
+          });
+        }
+
+        nextPurchases[existingPurchaseIndex] = overwritten;
+        updated++;
+        itemsImported += resolvedItems.length;
+        totalAmount += grandTotal;
+        return;
+      }
+
+      const newPurchase: Purchase = {
+        id: `pur-${baseTs}-${orderIdx}-${Math.floor(Math.random() * 1000)}`,
+        businessId: bizId,
+        locationId: validLocationId,
+        supplierId: supplier.id,
+        referenceNo: refNo,
+        purchaseDate: order.purchaseDate,
+        paymentDueDate: order.paymentDueDate,
+        status: order.status,
+        paymentStatus,
+        items: resolvedItems,
+        discountAmount,
+        taxAmount,
+        totalAmount: grandTotal,
+        paidAmount,
+        dueAmount,
+        notes: order.notes || 'Importé via fichier CSV',
+      };
+
+      supplier.currentBalance -= dueAmount;
+      if (newPurchase.status === 'received') {
+        resolvedItems.forEach((it) => {
+          const p = nextProducts.find((prd) => prd.id === it.productId);
+          if (p) {
+            const cur = p.locationStock[validLocationId] ?? 0;
+            p.locationStock[validLocationId] = cur + it.quantity;
+          }
+        });
+      }
+
+      nextPurchases.unshift(newPurchase);
+      created++;
+      itemsImported += resolvedItems.length;
+      totalAmount += grandTotal;
+    });
+
+    setState((prev) => ({
+      ...prev,
+      contacts: nextContacts,
+      products: nextProducts,
+      purchases: nextPurchases,
+    }));
+
+    return {
+      created,
+      updated,
+      skipped,
+      itemsImported,
+      productsCreated,
+      suppliersCreated,
+      totalAmount,
+    };
+  };
+
   const recordSale = (sale: Omit<Sale, 'id'>) => {
     const newSale: Sale = { ...sale, id: `sal-${Date.now()}` };
 
@@ -2713,6 +3020,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         recordPurchase,
         updatePurchase,
         deletePurchase,
+        bulkImportPurchases,
         recordSale,
         updateSale,
         deleteSale,

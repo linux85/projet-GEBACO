@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useERP } from '../../context/ERPContext';
-import { Product, Category, SubCategory, Brand, Unit, VariationTemplate } from '../../types';
+import { Product, Category, SubCategory, Brand, Unit, VariationTemplate, PurchaseStatus } from '../../types';
 import {
   Package,
   Plus,
@@ -35,19 +35,24 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  ShoppingBag,
 } from 'lucide-react';
 import { StockAdjustmentModal } from './StockAdjustmentModal';
 import { StockTransferModal } from './StockTransferModal';
 import { BarcodeGeneratorModal } from './BarcodeGeneratorModal';
 import { ProductImportModal } from './ProductImportModal';
 import { ProductExportModal } from './ProductExportModal';
+import { PurchaseCsvImportModal } from './PurchaseCsvImportModal';
+import { PurchaseCsvExportModal } from './PurchaseCsvExportModal';
 import { exportProductsStockToCSV } from '../../lib/productStockExport';
+import { exportPurchasesToCSV, generatePurchaseImportTemplate } from '../../lib/purchaseCsv';
 import { uploadFileToFirebaseStorage } from '../../lib/firebase';
 
 export const ProductManager: React.FC = () => {
   const {
     state,
     currentBusiness,
+    hasPermission,
     addProduct,
     updateProduct,
     deleteProduct,
@@ -69,8 +74,11 @@ export const ProductManager: React.FC = () => {
     deleteVariationTemplate,
   } = useERP();
 
+  const canViewPurchases = hasPermission('view_purchases');
+  const canManagePurchases = hasPermission('manage_purchases');
+
   const [activeSubTab, setActiveSubTab] = useState<
-    'catalog' | 'categories' | 'brands' | 'units' | 'variations'
+    'catalog' | 'categories' | 'brands' | 'units' | 'variations' | 'purchases'
   >('catalog');
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -93,6 +101,13 @@ export const ProductManager: React.FC = () => {
   const [showAddProductModal, setShowAddProductModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
+  const [showPurchaseCsvImportModal, setShowPurchaseCsvImportModal] = useState(false);
+  const [showPurchaseCsvExportModal, setShowPurchaseCsvExportModal] = useState(false);
+  const [purchaseSearchQuery, setPurchaseSearchQuery] = useState('');
+  const [purchaseLocationFilter, setPurchaseLocationFilter] = useState<string>(
+    state.currentLocationId !== 'all' ? state.currentLocationId : 'all'
+  );
+  const [purchaseStatusFilter, setPurchaseStatusFilter] = useState<'all' | PurchaseStatus>('all');
   const [exportModalFormat, setExportModalFormat] = useState<'xlsx' | 'csv'>('csv');
   const [exportProductIds, setExportProductIds] = useState<string[] | undefined>(undefined);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
@@ -575,70 +590,226 @@ export const ProductManager: React.FC = () => {
     }
   };
 
+  // Purchases & Supplies data for CSV Export/Import sub-tab
+  const businessPurchases = useMemo(() => {
+    return state.purchases
+      .filter((p) => p.businessId === currentBusiness.id)
+      .sort((a, b) => new Date(b.purchaseDate).getTime() - new Date(a.purchaseDate).getTime());
+  }, [state.purchases, currentBusiness.id]);
+
+  const filteredBusinessPurchases = useMemo(() => {
+    const q = purchaseSearchQuery.trim().toLowerCase();
+    return businessPurchases.filter((p) => {
+      if (purchaseLocationFilter !== 'all' && p.locationId !== purchaseLocationFilter) {
+        return false;
+      }
+      if (purchaseStatusFilter !== 'all' && p.status !== purchaseStatusFilter) {
+        return false;
+      }
+      if (!q) return true;
+
+      const supplier = state.contacts.find((c) => c.id === p.supplierId);
+      const loc = state.locations.find((l) => l.id === p.locationId);
+      if (p.referenceNo.toLowerCase().includes(q)) return true;
+      if (supplier && supplier.name.toLowerCase().includes(q)) return true;
+      if (loc && loc.name.toLowerCase().includes(q)) return true;
+
+      return p.items.some((item) => {
+        const prd = state.products.find((prod) => prod.id === item.productId);
+        return (
+          prd &&
+          (prd.name.toLowerCase().includes(q) || prd.sku.toLowerCase().includes(q))
+        );
+      });
+    });
+  }, [
+    businessPurchases,
+    purchaseLocationFilter,
+    purchaseStatusFilter,
+    purchaseSearchQuery,
+    state.contacts,
+    state.locations,
+    state.products,
+  ]);
+
+  const purchaseKpis = useMemo(() => {
+    let totalUnits = 0;
+    let totalAmount = 0;
+    let totalDue = 0;
+
+    filteredBusinessPurchases.forEach((p) => {
+      totalAmount += p.totalAmount;
+      totalDue += Math.max(0, p.totalAmount - p.paidAmount);
+      p.items.forEach((it) => {
+        totalUnits += it.quantity;
+      });
+    });
+
+    return {
+      ordersCount: filteredBusinessPurchases.length,
+      totalUnits,
+      totalAmount,
+      totalDue,
+    };
+  }, [filteredBusinessPurchases]);
+
+  const handleDirectExportPurchasesCSV = () => {
+    try {
+      const businessProducts = state.products.filter((p) => p.businessId === currentBusiness.id);
+      const result = exportPurchasesToCSV(
+        businessPurchases,
+        state.contacts,
+        businessProducts,
+        businessLocations,
+        {
+          delimiter: ';',
+          locationId: purchaseLocationFilter,
+          statusFilter: purchaseStatusFilter,
+          searchQuery: purchaseSearchQuery,
+          currencySymbol: currentBusiness.currencySymbol,
+        }
+      );
+      setBulkActionToast(
+        `Export CSV achats réussi (${result.exportedOrders} bon(s), ${result.exportedRows} ligne(s) article)`
+      );
+      setTimeout(() => setBulkActionToast(null), 4000);
+    } catch (err) {
+      console.error('Erreur export CSV achats:', err);
+    }
+  };
+
+  const handleDownloadPurchaseTemplateCSV = () => {
+    try {
+      generatePurchaseImportTemplate(';');
+      setBulkActionToast('Modèle CSV Achats & Approvisionnements téléchargé.');
+      setTimeout(() => setBulkActionToast(null), 3500);
+    } catch (err) {
+      console.error('Erreur téléchargement modèle CSV achats:', err);
+    }
+  };
+
   return (
     <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white">
       {/* Top Header & Sub-Tab Bar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-900 p-4 rounded-2xl border border-slate-800">
         <div className="flex items-center space-x-3 min-w-0">
           <div className="p-2.5 bg-blue-600/20 text-blue-400 rounded-xl border border-blue-500/30 shrink-0">
-            <Package className="w-6 h-6" />
+            {activeSubTab === 'purchases' ? (
+              <ShoppingBag className="w-6 h-6 text-indigo-400" />
+            ) : (
+              <Package className="w-6 h-6" />
+            )}
           </div>
           <div className="min-w-0">
-            <h2 className="text-base sm:text-lg font-bold">Gestion des Produits & Catalogues</h2>
+            <h2 className="text-base sm:text-lg font-bold">
+              {activeSubTab === 'purchases'
+                ? 'Achats & Approvisionnements (CSV)'
+                : 'Gestion des Produits & Catalogues'}
+            </h2>
             <p className="text-xs text-slate-400">
-              Articles simples et variables, calcul automatique des prix, stock par emplacement.
+              {activeSubTab === 'purchases'
+                ? 'Importez vos bons d’achat en masse ou exportez l’historique d’approvisionnement au format CSV.'
+                : 'Articles simples et variables, calcul automatique des prix, stock par emplacement.'}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            onClick={() => setShowImportModal(true)}
-            className="flex items-center justify-center space-x-2 px-3.5 min-h-[42px] sm:min-h-[38px] bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-emerald-500/30 shadow-sm whitespace-nowrap"
-            title="Importer des produits et initialiser les stocks via fichier CSV ou Excel"
-          >
-            <Upload className="w-4 h-4 text-emerald-400 shrink-0" />
-            <span>Importer</span>
-          </button>
+          {activeSubTab === 'purchases' ? (
+            <>
+              {canManagePurchases && (
+                <button
+                  type="button"
+                  onClick={() => setShowPurchaseCsvImportModal(true)}
+                  className="flex items-center justify-center space-x-2 px-3.5 min-h-[42px] sm:min-h-[38px] bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-emerald-950/40 whitespace-nowrap"
+                  title="Importer des achats et approvisionnements depuis un fichier CSV"
+                >
+                  <Upload className="w-4 h-4 shrink-0" />
+                  <span>Importer Achats CSV</span>
+                </button>
+              )}
 
-          {/* DEDICATED CSV EXPORT BUTTON GROUP */}
-          <div className="relative inline-flex items-center rounded-xl bg-blue-600/20 border border-blue-500/30 p-0.5 shadow-sm">
-            <button
-              type="button"
-              onClick={handleDirectExportCatalogCSV}
-              className="flex items-center space-x-1.5 px-3 min-h-[38px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white font-bold rounded-lg text-xs transition-all cursor-pointer whitespace-nowrap"
-              title="Télécharger immédiatement le catalogue filtré en fichier CSV (Point-virgule UTF-8)"
-            >
-              <FileText className="w-4 h-4 text-blue-400 shrink-0" />
-              <span>Exporter CSV</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleOpenExportModal('csv')}
-              className="px-2.5 min-h-[38px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg text-xs transition-all border-l border-blue-500/30 cursor-pointer"
-              title="Paramètres avancés d'exportation CSV (séparateurs, magasins, filtres)"
-            >
-              <Sliders className="w-3.5 h-3.5" />
-            </button>
-          </div>
+              <div className="relative inline-flex items-center rounded-xl bg-blue-600/20 border border-blue-500/30 p-0.5 shadow-sm">
+                <button
+                  type="button"
+                  onClick={handleDirectExportPurchasesCSV}
+                  className="flex items-center space-x-1.5 px-3 min-h-[38px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white font-bold rounded-lg text-xs transition-all cursor-pointer whitespace-nowrap"
+                  title="Exporter immédiatement les achats filtrés en CSV (UTF-8 Point-virgule)"
+                >
+                  <Download className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>Exporter Achats CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPurchaseCsvExportModal(true)}
+                  className="px-2.5 min-h-[38px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg text-xs transition-all border-l border-blue-500/30 cursor-pointer"
+                  title="Paramètres avancés et aperçu d'exportation CSV des achats"
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                </button>
+              </div>
 
-          {/* EXCEL EXPORT BUTTON */}
-          <button
-            onClick={() => handleOpenExportModal('xlsx')}
-            className="flex items-center justify-center space-x-1.5 px-3 min-h-[42px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-slate-700 shadow-sm whitespace-nowrap"
-            title="Exporter rapport complet avec KPIs et totaux en format Excel (.xlsx)"
-          >
-            <FileSpreadsheet className="w-4 h-4 text-emerald-400 shrink-0" />
-            <span>Excel (.xlsx)</span>
-          </button>
+              <button
+                type="button"
+                onClick={handleDownloadPurchaseTemplateCSV}
+                className="flex items-center justify-center space-x-1.5 px-3 min-h-[42px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-slate-700 shadow-sm whitespace-nowrap"
+                title="Télécharger un fichier modèle CSV prêt à remplir pour l'import d'achats"
+              >
+                <FileText className="w-4 h-4 text-indigo-400 shrink-0" />
+                <span>Modèle CSV</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                onClick={() => setShowImportModal(true)}
+                className="flex items-center justify-center space-x-2 px-3.5 min-h-[42px] sm:min-h-[38px] bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-emerald-500/30 shadow-sm whitespace-nowrap"
+                title="Importer des produits et initialiser les stocks via fichier CSV ou Excel"
+              >
+                <Upload className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>Importer</span>
+              </button>
 
-          <button
-            onClick={handleOpenAddModal}
-            className="flex-1 sm:flex-none flex items-center justify-center space-x-2 px-4 min-h-[42px] sm:min-h-[38px] bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-blue-900/30 whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4 shrink-0" />
-            <span>Créer un Nouveau Produit</span>
-          </button>
+              {/* DEDICATED CSV EXPORT BUTTON GROUP */}
+              <div className="relative inline-flex items-center rounded-xl bg-blue-600/20 border border-blue-500/30 p-0.5 shadow-sm">
+                <button
+                  type="button"
+                  onClick={handleDirectExportCatalogCSV}
+                  className="flex items-center space-x-1.5 px-3 min-h-[38px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white font-bold rounded-lg text-xs transition-all cursor-pointer whitespace-nowrap"
+                  title="Télécharger immédiatement le catalogue filtré en fichier CSV (Point-virgule UTF-8)"
+                >
+                  <FileText className="w-4 h-4 text-blue-400 shrink-0" />
+                  <span>Exporter CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenExportModal('csv')}
+                  className="px-2.5 min-h-[38px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg text-xs transition-all border-l border-blue-500/30 cursor-pointer"
+                  title="Paramètres avancés d'exportation CSV (séparateurs, magasins, filtres)"
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* EXCEL EXPORT BUTTON */}
+              <button
+                onClick={() => handleOpenExportModal('xlsx')}
+                className="flex items-center justify-center space-x-1.5 px-3 min-h-[42px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-slate-700 shadow-sm whitespace-nowrap"
+                title="Exporter rapport complet avec KPIs et totaux en format Excel (.xlsx)"
+              >
+                <FileSpreadsheet className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>Excel (.xlsx)</span>
+              </button>
+
+              <button
+                onClick={handleOpenAddModal}
+                className="flex-1 sm:flex-none flex items-center justify-center space-x-2 px-4 min-h-[42px] sm:min-h-[38px] bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-blue-900/30 whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>Créer un Nouveau Produit</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 
@@ -703,6 +874,20 @@ export const ProductManager: React.FC = () => {
           <Settings2 className="w-4 h-4 shrink-0" />
           <span>Modèles de Variation</span>
         </button>
+
+        {canViewPurchases && (
+          <button
+            onClick={() => setActiveSubTab('purchases')}
+            className={`flex items-center space-x-2 px-4 min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+              activeSubTab === 'purchases'
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+            }`}
+          >
+            <ShoppingBag className="w-4 h-4 shrink-0" />
+            <span>Achats &amp; Approvisionnements ({businessPurchases.length})</span>
+          </button>
+        )}
       </div>
 
       {/* SUB-TAB 1: CATALOG */}
@@ -1780,6 +1965,282 @@ export const ProductManager: React.FC = () => {
         </div>
       )}
 
+      {/* SUB-TAB 6: ACHATS & APPROVISIONNEMENTS (CSV EXPORT / IMPORT) */}
+      {activeSubTab === 'purchases' && canViewPurchases && (
+        <div className="space-y-4">
+          {/* Dedicated CSV Action Banner */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-start space-x-3 min-w-0">
+              <div className="p-2.5 rounded-xl bg-indigo-600/20 border border-indigo-500/30 text-indigo-400 shrink-0">
+                <FileText className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-white">
+                  Importation &amp; Exportation CSV des Achats et Approvisionnements
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Chaque ligne CSV représente un article approvisionné. Les lignes partageant une même{' '}
+                  <span className="text-slate-200 font-semibold">Référence Achat</span> sont regroupées en un seul bon et mettent automatiquement à jour le stock dès réception.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {canManagePurchases && (
+                <button
+                  type="button"
+                  onClick={() => setShowPurchaseCsvImportModal(true)}
+                  className="flex items-center space-x-2 px-3.5 min-h-[40px] bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-colors shadow-sm cursor-pointer whitespace-nowrap"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>Importer un fichier CSV</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleDirectExportPurchasesCSV}
+                className="flex items-center space-x-2 px-3.5 min-h-[40px] bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition-colors shadow-sm cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-4 h-4" />
+                <span>Exporter CSV ({filteredBusinessPurchases.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowPurchaseCsvExportModal(true)}
+                className="flex items-center space-x-1.5 px-3 min-h-[40px] bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl border border-slate-700 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Sliders className="w-3.5 h-3.5 text-blue-400" />
+                <span>Paramètres &amp; Aperçu</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDownloadPurchaseTemplateCSV}
+                className="flex items-center space-x-1.5 px-3 min-h-[40px] bg-slate-800 hover:bg-slate-700 text-indigo-300 rounded-xl border border-slate-700 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>Modèle CSV</span>
+              </button>
+            </div>
+          </div>
+
+          {/* KPI Summary */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+              <div className="text-[11px] font-semibold text-slate-400">Bons d&apos;achat filtrés</div>
+              <div className="text-lg font-extrabold text-white mt-1">
+                {purchaseKpis.ordersCount}
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+              <div className="text-[11px] font-semibold text-slate-400">Unités approvisionnées</div>
+              <div className="text-lg font-extrabold text-blue-400 mt-1">
+                {purchaseKpis.totalUnits.toLocaleString('fr-FR')}
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+              <div className="text-[11px] font-semibold text-slate-400">Montant total achats</div>
+              <div className="text-lg font-extrabold text-emerald-400 mt-1">
+                {purchaseKpis.totalAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
+              </div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
+              <div className="text-[11px] font-semibold text-slate-400">Reste dû fournisseurs</div>
+              <div className="text-lg font-extrabold text-amber-400 mt-1">
+                {purchaseKpis.totalDue.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
+              </div>
+            </div>
+          </div>
+
+          {/* Filter Bar */}
+          <div className="flex flex-col lg:flex-row items-center justify-between gap-3 bg-slate-900 p-3 rounded-xl border border-slate-800">
+            <div className="relative flex-1 w-full">
+              <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+              <input
+                type="text"
+                placeholder="Rechercher par référence bon, fournisseur, produit ou SKU..."
+                value={purchaseSearchQuery}
+                onChange={(e) => setPurchaseSearchQuery(e.target.value)}
+                className="w-full bg-slate-800 text-white pl-9 pr-3 py-2 sm:py-1.5 rounded-lg border border-slate-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex items-center gap-2 w-full lg:w-auto">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <MapPin className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                <span className="text-xs text-slate-400 font-semibold shrink-0">Magasin:</span>
+                <select
+                  value={purchaseLocationFilter}
+                  onChange={(e) => setPurchaseLocationFilter(e.target.value)}
+                  className="min-w-0 flex-1 lg:flex-initial bg-slate-800 border border-slate-700 text-white text-xs rounded-lg p-2 sm:p-1.5 font-semibold focus:outline-none"
+                >
+                  <option value="all">Tous les magasins</option>
+                  {businessLocations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-xs text-slate-400 font-semibold shrink-0">Statut:</span>
+                <select
+                  value={purchaseStatusFilter}
+                  onChange={(e) => setPurchaseStatusFilter(e.target.value as 'all' | PurchaseStatus)}
+                  className="min-w-0 flex-1 lg:flex-initial bg-slate-800 border border-slate-700 text-white text-xs rounded-lg p-2 sm:p-1.5 font-semibold focus:outline-none"
+                >
+                  <option value="all">Tous les statuts</option>
+                  <option value="received">Reçu (Stock crédité)</option>
+                  <option value="pending">En attente</option>
+                  <option value="ordered">Commandé</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Purchases Table */}
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 uppercase text-[10px] tracking-wider">
+                    <th className="py-3 px-3.5 font-bold">Référence</th>
+                    <th className="py-3 px-3.5 font-bold">Date / Échéance</th>
+                    <th className="py-3 px-3.5 font-bold">Fournisseur</th>
+                    <th className="py-3 px-3.5 font-bold">Magasin</th>
+                    <th className="py-3 px-3.5 font-bold">Articles approvisionnés</th>
+                    <th className="py-3 px-3.5 font-bold text-right">Total Net</th>
+                    <th className="py-3 px-3.5 font-bold text-right">Payé / Dû</th>
+                    <th className="py-3 px-3.5 font-bold text-center">Réception</th>
+                    <th className="py-3 px-3.5 font-bold text-center">Paiement</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {filteredBusinessPurchases.map((purchase) => {
+                    const supplier = state.contacts.find((c) => c.id === purchase.supplierId);
+                    const loc = state.locations.find((l) => l.id === purchase.locationId);
+                    const totalQty = purchase.items.reduce((s, i) => s + i.quantity, 0);
+                    const dueAmount = Math.max(0, purchase.totalAmount - purchase.paidAmount);
+
+                    const firstItem = purchase.items[0];
+                    const firstProd = firstItem
+                      ? state.products.find((pr) => pr.id === firstItem.productId)
+                      : null;
+
+                    return (
+                      <tr key={purchase.id} className="hover:bg-slate-800/40 transition-colors">
+                        <td className="py-3 px-3.5 font-bold text-white whitespace-nowrap">
+                          {purchase.referenceNo}
+                        </td>
+                        <td className="py-3 px-3.5 text-slate-300 whitespace-nowrap">
+                          <div>{new Date(purchase.purchaseDate).toLocaleDateString('fr-FR')}</div>
+                          {purchase.paymentDueDate && (
+                            <div className="text-[10px] text-slate-500">
+                              Éch. {new Date(purchase.paymentDueDate).toLocaleDateString('fr-FR')}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3.5 font-semibold text-slate-200">
+                          {supplier?.name || 'Fournisseur'}
+                        </td>
+                        <td className="py-3 px-3.5 text-slate-300 whitespace-nowrap">
+                          {loc?.name || '—'}
+                        </td>
+                        <td className="py-3 px-3.5 text-slate-300">
+                          <div className="font-medium text-white truncate max-w-[220px]">
+                            {firstProd?.name || 'Produit'}
+                            {purchase.items.length > 1 && (
+                              <span className="text-indigo-400 font-bold ml-1">
+                                +{purchase.items.length - 1} autre{purchase.items.length - 1 > 1 ? 's' : ''}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            {purchase.items.length} ligne(s) • {totalQty} unité(s)
+                          </div>
+                        </td>
+                        <td className="py-3 px-3.5 text-right font-bold text-white whitespace-nowrap">
+                          {purchase.totalAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
+                        </td>
+                        <td className="py-3 px-3.5 text-right whitespace-nowrap">
+                          <div className="text-emerald-400 font-semibold">
+                            {purchase.paidAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
+                          </div>
+                          {dueAmount > 0 && (
+                            <div className="text-[10px] text-rose-400 font-semibold">
+                              Dû: {dueAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3.5 text-center whitespace-nowrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                              purchase.status === 'received'
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : purchase.status === 'ordered'
+                                  ? 'bg-blue-500/15 text-blue-300 border-blue-500/30'
+                                  : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            }`}
+                          >
+                            {purchase.status === 'received'
+                              ? 'Reçu'
+                              : purchase.status === 'ordered'
+                                ? 'Commandé'
+                                : 'En attente'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3.5 text-center whitespace-nowrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                              purchase.paymentStatus === 'paid'
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : purchase.paymentStatus === 'partial'
+                                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                  : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                            }`}
+                          >
+                            {purchase.paymentStatus === 'paid'
+                              ? 'Payé'
+                              : purchase.paymentStatus === 'partial'
+                                ? 'Partiel'
+                                : 'Dû'}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+
+                  {filteredBusinessPurchases.length === 0 && (
+                    <tr>
+                      <td colSpan={9} className="py-10 text-center text-slate-500">
+                        <div className="flex flex-col items-center space-y-2">
+                          <ShoppingBag className="w-8 h-8 text-slate-600" />
+                          <p className="text-xs font-medium">
+                            Aucun achat ou approvisionnement trouvé avec les filtres actuels.
+                          </p>
+                          {canManagePurchases && (
+                            <button
+                              type="button"
+                              onClick={() => setShowPurchaseCsvImportModal(true)}
+                              className="mt-1 px-3.5 py-2 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white rounded-lg border border-emerald-500/30 text-xs font-bold transition-colors cursor-pointer"
+                            >
+                              Importer des achats depuis un fichier CSV
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* CREATE / EDIT PRODUCT MODAL */}
       {showAddProductModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-2.5 sm:p-4 overflow-y-auto">
@@ -2758,6 +3219,25 @@ export const ProductManager: React.FC = () => {
         initialStockFilter={stockFilterMode}
         initialFormat={exportModalFormat}
         selectedProductIds={exportProductIds}
+      />
+
+      {/* PURCHASES & SUPPLIES CSV IMPORT MODAL */}
+      <PurchaseCsvImportModal
+        isOpen={showPurchaseCsvImportModal}
+        onClose={() => setShowPurchaseCsvImportModal(false)}
+        onSuccess={() => {
+          setBulkActionToast('Importation CSV des achats et approvisionnements terminée.');
+          setTimeout(() => setBulkActionToast(null), 4000);
+        }}
+      />
+
+      {/* PURCHASES & SUPPLIES CSV EXPORT MODAL */}
+      <PurchaseCsvExportModal
+        isOpen={showPurchaseCsvExportModal}
+        onClose={() => setShowPurchaseCsvExportModal(false)}
+        initialLocationId={purchaseLocationFilter}
+        initialSearchQuery={purchaseSearchQuery}
+        initialStatusFilter={purchaseStatusFilter}
       />
 
       {/* QUICK PRICE MODIFIER MODAL */}
