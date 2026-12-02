@@ -47,6 +47,8 @@ import {
   Pie,
   Legend,
 } from 'recharts';
+import { usePagination } from '../../hooks/usePagination';
+import { Pagination } from '../common/Pagination';
 
 interface DailySalesTrackerProps {
   onViewSale?: (sale: Sale) => void;
@@ -300,6 +302,46 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
     sortField,
     sortAsc,
   ]);
+
+  const productAggregationsPagination = usePagination({
+    items: productAggregations,
+    initialPageSize: 20,
+    resetDeps: [
+      dateMode,
+      selectedDate,
+      startDate,
+      endDate,
+      filterLocationId,
+      filterCategoryId,
+      filterSubCategoryId,
+      filterPaymentMethod,
+      filterStatus,
+      searchQuery,
+      sortField,
+      sortAsc,
+      activeDimensionTab,
+      currentBusiness.id,
+    ],
+  });
+
+  const journalPagination = usePagination({
+    items: dateFilteredSales,
+    initialPageSize: 20,
+    resetDeps: [
+      dateMode,
+      selectedDate,
+      startDate,
+      endDate,
+      filterLocationId,
+      filterCategoryId,
+      filterSubCategoryId,
+      filterPaymentMethod,
+      filterStatus,
+      searchQuery,
+      activeDimensionTab,
+      currentBusiness.id,
+    ],
+  });
 
   // 3. CATEGORY LEVEL SALES AGGREGATION
   const categoryAggregations = useMemo(() => {
@@ -648,7 +690,7 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
   const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#06b6d4', '#f97316'];
 
   return (
-    <div className="space-y-6 text-white print:text-black print:bg-white">
+    <div className="space-y-6 text-white overflow-x-clip print:text-black print:bg-white">
       {/* Header & Date Controls Banner */}
       <div className="bg-slate-900 border border-slate-800 p-4 sm:p-5 rounded-2xl shadow-sm space-y-4 print:border-none print:p-0">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -1143,11 +1185,14 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
           </div>
 
           {/* Products Table */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+          <div
+            ref={productAggregationsPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+          >
             <div className="p-4 bg-slate-950 font-bold text-sm border-b border-slate-800 flex flex-wrap justify-between items-center gap-2">
               <div className="flex items-center space-x-2">
                 <Package className="w-4 h-4 text-blue-400" />
-                <span>Détail des Ventes par Produit ({productAggregations.length})</span>
+                <span className="tabular-nums">Détail des Ventes par Produit ({productAggregations.length})</span>
               </div>
               <div className="flex items-center space-x-2 text-xs">
                 <span className="text-slate-400 font-normal">Trier par :</span>
@@ -1218,7 +1263,7 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
                       </td>
                     </tr>
                   ) : (
-                    productAggregations.map((prod) => {
+                    productAggregationsPagination.paginatedItems.map((prod) => {
                       const shareOfTotal = totalRevenue > 0 ? (prod.revenue / totalRevenue) * 100 : 0;
                       const marginPct = prod.revenue > 0 ? (prod.profit / prod.revenue) * 100 : 0;
                       const avgUnitPrice = prod.quantitySold > 0 ? prod.revenue / prod.quantitySold : 0;
@@ -1265,24 +1310,24 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
                           </td>
 
                           {/* Quantity */}
-                          <td className="p-3 text-center">
+                          <td className="p-3 text-center tabular-nums">
                             <span className="px-2 py-1 bg-blue-600/20 text-blue-300 font-bold rounded-lg border border-blue-500/30 text-xs">
                               {prod.quantitySold}
                             </span>
                           </td>
 
                           {/* Avg Unit Price */}
-                          <td className="p-3 text-right text-slate-300 font-medium">
+                          <td className="p-3 text-right text-slate-300 font-medium tabular-nums">
                             {Math.round(avgUnitPrice).toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
                           </td>
 
                           {/* Total Revenue */}
-                          <td className="p-3 text-right font-black text-emerald-400 text-xs">
+                          <td className="p-3 text-right font-black text-emerald-400 text-xs tabular-nums">
                             {prod.revenue.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
                           </td>
 
                           {/* Profit & Margin */}
-                          <td className="p-3 text-right">
+                          <td className="p-3 text-right tabular-nums">
                             <div className="font-bold text-teal-300">
                               {Math.round(prod.profit).toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
                             </div>
@@ -1292,7 +1337,7 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
                           </td>
 
                           {/* Share % */}
-                          <td className="p-3 text-center">
+                          <td className="p-3 text-center tabular-nums">
                             <div className="w-16 mx-auto bg-slate-800 rounded-full h-2 overflow-hidden border border-slate-700">
                               <div
                                 className="bg-emerald-500 h-full rounded-full"
@@ -1311,25 +1356,41 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
                 {productAggregations.length > 0 && (
                   <tfoot className="bg-slate-950 font-bold text-xs border-t border-slate-700">
                     <tr>
-                      <td colSpan={3} className="p-3 text-white uppercase text-[11px]">
+                      <td colSpan={3} className="p-3 text-white uppercase text-[11px] tabular-nums">
                         Total Sélection ({productAggregations.length} produits)
                       </td>
-                      <td className="p-3 text-center text-blue-400 text-sm">
+                      <td className="p-3 text-center text-blue-400 text-sm tabular-nums">
                         {totalItemsCount}
                       </td>
                       <td className="p-3 text-right text-slate-400">-</td>
-                      <td className="p-3 text-right text-emerald-400 text-sm font-black">
+                      <td className="p-3 text-right text-emerald-400 text-sm font-black tabular-nums">
                         {totalRevenue.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
                       </td>
-                      <td className="p-3 text-right text-teal-400 text-sm font-black">
+                      <td className="p-3 text-right text-teal-400 text-sm font-black tabular-nums">
                         {Math.round(totalProfit).toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
                       </td>
-                      <td className="p-3 text-center text-white">100%</td>
+                      <td className="p-3 text-center text-white tabular-nums">100%</td>
                     </tr>
                   </tfoot>
                 )}
               </table>
             </div>
+
+            <Pagination
+              currentPage={productAggregationsPagination.currentPage}
+              totalPages={productAggregationsPagination.totalPages}
+              totalItems={productAggregationsPagination.totalItems}
+              pageSize={productAggregationsPagination.pageSize}
+              pageSizeOptions={productAggregationsPagination.pageSizeOptions}
+              startIndex={productAggregationsPagination.startIndex}
+              endIndex={productAggregationsPagination.endIndex}
+              pageNumbers={productAggregationsPagination.pageNumbers}
+              onPageChange={productAggregationsPagination.goToPage}
+              onPageSizeChange={productAggregationsPagination.changePageSize}
+              itemLabel="produit"
+              itemLabelPlural="produits"
+              accentColor="blue"
+            />
           </div>
         </div>
       )}
@@ -1657,11 +1718,14 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
       {/* 4. JOURNAL DES TICKETS TAB VIEW */}
       {/* ========================================================================= */}
       {activeDimensionTab === 'journal' && (
-        <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+        <div
+          ref={journalPagination.tableTopRef}
+          className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+        >
           <div className="p-4 bg-slate-950 font-bold text-sm border-b border-slate-800 flex flex-wrap justify-between items-center gap-2">
             <div className="flex items-center space-x-2">
               <Receipt className="w-4 h-4 text-purple-400" />
-              <span>Journal Chronologique des Ventes ({dateFilteredSales.length})</span>
+              <span className="tabular-nums">Journal Chronologique des Ventes ({dateFilteredSales.length})</span>
             </div>
             <span className="text-xs text-slate-400 font-normal tabular-nums">
               {totalRevenue.toLocaleString('fr-FR')} {currentBusiness.currencySymbol} au total
@@ -1690,7 +1754,7 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
                     </td>
                   </tr>
                 ) : (
-                  dateFilteredSales.map((sale) => {
+                  journalPagination.paginatedItems.map((sale) => {
                     const loc = state.locations.find((l) => l.id === sale.locationId);
                     const cust = state.contacts.find((c) => c.id === sale.customerId);
                     const itemsSummary = (sale.items || [])
@@ -1699,7 +1763,7 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
 
                     return (
                       <tr key={sale.id} className="hover:bg-slate-800/40 transition-colors">
-                        <td className="p-3 font-mono font-bold text-white">
+                        <td className="p-3 font-mono font-bold text-white tabular-nums">
                           <div>{sale.invoiceNo}</div>
                           <div className="text-[10px] text-slate-400 font-sans">{sale.saleDate}</div>
                         </td>
@@ -1730,11 +1794,11 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
                           </span>
                         </td>
 
-                        <td className="p-3 text-right font-black text-emerald-400">
+                        <td className="p-3 text-right font-black text-emerald-400 tabular-nums">
                           {sale.totalAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
                         </td>
 
-                        <td className="p-3 text-right font-bold text-slate-200">
+                        <td className="p-3 text-right font-bold text-slate-200 tabular-nums">
                           {sale.paidAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
                         </td>
 
@@ -1762,6 +1826,22 @@ export const DailySalesTracker: React.FC<DailySalesTrackerProps> = ({ onViewSale
               </tbody>
             </table>
           </div>
+
+          <Pagination
+            currentPage={journalPagination.currentPage}
+            totalPages={journalPagination.totalPages}
+            totalItems={journalPagination.totalItems}
+            pageSize={journalPagination.pageSize}
+            pageSizeOptions={journalPagination.pageSizeOptions}
+            startIndex={journalPagination.startIndex}
+            endIndex={journalPagination.endIndex}
+            pageNumbers={journalPagination.pageNumbers}
+            onPageChange={journalPagination.goToPage}
+            onPageSizeChange={journalPagination.changePageSize}
+            itemLabel="vente"
+            itemLabelPlural="ventes"
+            accentColor="purple"
+          />
         </div>
       )}
 

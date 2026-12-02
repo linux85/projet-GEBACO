@@ -40,6 +40,8 @@ import {
   isFirebaseAdminAccount,
   sendPasswordResetEmail,
 } from '../../lib/firebase';
+import { usePagination } from '../../hooks/usePagination';
+import { Pagination } from '../common/Pagination';
 
 export const UserManager: React.FC = () => {
   const {
@@ -523,8 +525,14 @@ export const UserManager: React.FC = () => {
     (r) => r.isPredefined || r.businessId === currentBusiness.id
   );
 
+  const usersPagination = usePagination({
+    items: businessUsers,
+    initialPageSize: 20,
+    resetDeps: [activeTab, currentBusiness.id],
+  });
+
   return (
-    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white">
+    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white overflow-x-clip">
       {/* Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xs">
         <div className="flex items-center space-x-3 min-w-0">
@@ -624,7 +632,10 @@ export const UserManager: React.FC = () => {
             </div>
           )}
 
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xs">
+          <div
+            ref={usersPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xs"
+          >
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs min-w-[760px]">
               <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
@@ -639,7 +650,7 @@ export const UserManager: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
-                {businessUsers.map((u) => {
+                {usersPagination.paginatedItems.map((u) => {
                   const role = state.roles.find((r) => r.id === u.roleId);
                   const loc = state.locations.find((l) => u.locationIds?.includes(l.id));
                   const isCurrent = u.id === currentUser?.id;
@@ -743,6 +754,22 @@ export const UserManager: React.FC = () => {
               </tbody>
               </table>
             </div>
+
+            <Pagination
+              currentPage={usersPagination.currentPage}
+              totalPages={usersPagination.totalPages}
+              totalItems={usersPagination.totalItems}
+              pageSize={usersPagination.pageSize}
+              pageSizeOptions={usersPagination.pageSizeOptions}
+              startIndex={usersPagination.startIndex}
+              endIndex={usersPagination.endIndex}
+              pageNumbers={usersPagination.pageNumbers}
+              onPageChange={usersPagination.goToPage}
+              onPageSizeChange={usersPagination.changePageSize}
+              itemLabel="utilisateur"
+              itemLabelPlural="utilisateurs"
+              accentColor="purple"
+            />
           </div>
         </div>
       )}

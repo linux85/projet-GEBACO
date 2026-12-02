@@ -2,6 +2,8 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useERP } from '../../context/ERPContext';
 import { Sale, SaleStatus, PaymentStatus, PaymentMethod, SaleItem, Product } from '../../types';
 import { DailySalesTracker } from '../reports/DailySalesTracker';
+import { usePagination } from '../../hooks/usePagination';
+import { Pagination } from '../common/Pagination';
 import {
   FileText,
   Search,
@@ -272,6 +274,12 @@ export const SaleManager: React.FC = () => {
     return true;
   });
 
+  const salesPagination = usePagination({
+    items: filteredSales,
+    initialPageSize: 20,
+    resetDeps: [searchQuery, selectedStatus, activeSalesTab, currentBusiness.id],
+  });
+
   const [onlyInStockInModal, setOnlyInStockInModal] = useState<boolean>(true);
 
   // Helper to compute stock of a product in a given store
@@ -313,7 +321,7 @@ export const SaleManager: React.FC = () => {
   const selectedProductObj = state.products.find((p) => p.id === selectedProductToAdd);
 
   return (
-    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white">
+    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white overflow-x-clip">
       {/* Top Main Navigation Tabs */}
       <div className="flex items-center space-x-2 border-b border-slate-800 pb-3 overflow-x-auto">
         <button
@@ -402,7 +410,10 @@ export const SaleManager: React.FC = () => {
           </div>
 
       {/* Sales Table */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+      <div
+        ref={salesPagination.tableTopRef}
+        className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+      >
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs min-w-[780px]">
           <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
@@ -418,14 +429,14 @@ export const SaleManager: React.FC = () => {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800">
-            {filteredSales.length === 0 ? (
+            {salesPagination.totalItems === 0 ? (
               <tr>
                 <td colSpan={8} className="p-8 text-center text-slate-500">
                   Aucune vente ou devis trouvé.
                 </td>
               </tr>
             ) : (
-              filteredSales.map((s) => {
+              salesPagination.paginatedItems.map((s) => {
                 const customer = state.contacts.find((c) => c.id === s.customerId);
                 const location = state.locations.find((l) => l.id === s.locationId);
 
@@ -518,6 +529,22 @@ export const SaleManager: React.FC = () => {
           </tbody>
           </table>
         </div>
+
+        <Pagination
+          currentPage={salesPagination.currentPage}
+          totalPages={salesPagination.totalPages}
+          totalItems={salesPagination.totalItems}
+          pageSize={salesPagination.pageSize}
+          pageSizeOptions={salesPagination.pageSizeOptions}
+          startIndex={salesPagination.startIndex}
+          endIndex={salesPagination.endIndex}
+          pageNumbers={salesPagination.pageNumbers}
+          onPageChange={salesPagination.goToPage}
+          onPageSizeChange={salesPagination.changePageSize}
+          itemLabel="document"
+          itemLabelPlural="documents"
+          accentColor="emerald"
+        />
       </div>
     </>
   )}

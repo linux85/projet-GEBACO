@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useERP } from '../../context/ERPContext';
-import { Product, Category, SubCategory, Brand, Unit, VariationTemplate, PurchaseStatus } from '../../types';
+import { Product, Category, SubCategory, Brand, Unit, VariationTemplate, PurchaseStatus, PaymentStatus } from '../../types';
 import {
   Package,
   Plus,
   Sliders,
   ArrowRightLeft,
+  ArrowUpDown,
   Barcode,
   Search,
   Check,
@@ -27,14 +28,12 @@ import {
   TrendingUp,
   Percent,
   CheckCircle2,
+  CheckSquare,
+  Square,
   Bell,
   FolderTree,
   GitBranch,
   MapPin,
-  ChevronLeft,
-  ChevronRight,
-  ChevronsLeft,
-  ChevronsRight,
   ShoppingBag,
 } from 'lucide-react';
 import { StockAdjustmentModal } from './StockAdjustmentModal';
@@ -47,6 +46,8 @@ import { PurchaseCsvExportModal } from './PurchaseCsvExportModal';
 import { exportProductsStockToCSV } from '../../lib/productStockExport';
 import { exportPurchasesToCSV, generatePurchaseImportTemplate } from '../../lib/purchaseCsv';
 import { uploadFileToFirebaseStorage } from '../../lib/firebase';
+import { usePagination } from '../../hooks/usePagination';
+import { Pagination } from '../common/Pagination';
 
 export const ProductManager: React.FC = () => {
   const {
@@ -89,25 +90,22 @@ export const ProductManager: React.FC = () => {
   );
   const [stockFilterMode, setStockFilterMode] = useState<'all' | 'in_stock' | 'out_of_stock' | 'low_stock'>('all');
 
-  // Pagination (20 items per page)
-  const ITEMS_PER_PAGE = 20;
-  const [currentPage, setCurrentPage] = useState<number>(1);
-
-  // Reset to page 1 when filters change
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [searchQuery, selectedCategory, selectedSubCategory, selectedLocationFilter, stockFilterMode]);
-
   const [showAddProductModal, setShowAddProductModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showPurchaseCsvImportModal, setShowPurchaseCsvImportModal] = useState(false);
   const [showPurchaseCsvExportModal, setShowPurchaseCsvExportModal] = useState(false);
+  const [exportSelectedPurchasesOnly, setExportSelectedPurchasesOnly] = useState(false);
   const [purchaseSearchQuery, setPurchaseSearchQuery] = useState('');
   const [purchaseLocationFilter, setPurchaseLocationFilter] = useState<string>(
     state.currentLocationId !== 'all' ? state.currentLocationId : 'all'
   );
   const [purchaseStatusFilter, setPurchaseStatusFilter] = useState<'all' | PurchaseStatus>('all');
+  const [purchasePaymentFilter, setPurchasePaymentFilter] = useState<'all' | PaymentStatus>('all');
+  const [purchaseSortBy, setPurchaseSortBy] = useState<
+    'date_desc' | 'date_asc' | 'amount_desc' | 'amount_asc' | 'due_desc' | 'ref_asc'
+  >('date_desc');
+  const [selectedPurchaseIds, setSelectedPurchaseIds] = useState<string[]>([]);
   const [exportModalFormat, setExportModalFormat] = useState<'xlsx' | 'csv'>('csv');
   const [exportProductIds, setExportProductIds] = useState<string[] | undefined>(undefined);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
@@ -449,30 +447,22 @@ export const ProductManager: React.FC = () => {
     return true;
   });
 
-  // Pagination Calculations (20 items per page)
-  const totalProducts = filteredProducts.length;
-  const totalPages = Math.max(1, Math.ceil(totalProducts / ITEMS_PER_PAGE));
-  const validCurrentPage = Math.min(Math.max(1, currentPage), totalPages);
-  const startIndex = (validCurrentPage - 1) * ITEMS_PER_PAGE;
-  const endIndex = Math.min(startIndex + ITEMS_PER_PAGE, totalProducts);
-  const paginatedProducts = filteredProducts.slice(startIndex, endIndex);
-
-  // Generate page numbers with ellipses
-  const pageNumbers = useMemo(() => {
-    const pages: (number | string)[] = [];
-    if (totalPages <= 7) {
-      for (let i = 1; i <= totalPages; i++) pages.push(i);
-    } else {
-      if (validCurrentPage <= 4) {
-        pages.push(1, 2, 3, 4, 5, '...', totalPages);
-      } else if (validCurrentPage >= totalPages - 3) {
-        pages.push(1, '...', totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages);
-      } else {
-        pages.push(1, '...', validCurrentPage - 1, validCurrentPage, validCurrentPage + 1, '...', totalPages);
-      }
-    }
-    return pages;
-  }, [totalPages, validCurrentPage]);
+  // Catalog Pagination (20 items per page default, auto-reset on filter/tab/business change)
+  const catalogPagination = usePagination({
+    items: filteredProducts,
+    initialPageSize: 20,
+    resetDeps: [
+      searchQuery,
+      selectedCategory,
+      selectedSubCategory,
+      selectedLocationFilter,
+      stockFilterMode,
+      activeSubTab,
+      currentBusiness.id,
+    ],
+  });
+  const totalProducts = catalogPagination.totalItems;
+  const paginatedProducts = catalogPagination.paginatedItems;
 
   // Bulk Selection Logic
   const isAllCurrentPageSelected =
@@ -592,18 +582,19 @@ export const ProductManager: React.FC = () => {
 
   // Purchases & Supplies data for CSV Export/Import sub-tab
   const businessPurchases = useMemo(() => {
-    return state.purchases
-      .filter((p) => p.businessId === currentBusiness.id)
-      .sort((a, b) => new Date(b.purchaseDate).getTime() - new Date(a.purchaseDate).getTime());
+    return state.purchases.filter((p) => p.businessId === currentBusiness.id);
   }, [state.purchases, currentBusiness.id]);
 
   const filteredBusinessPurchases = useMemo(() => {
     const q = purchaseSearchQuery.trim().toLowerCase();
-    return businessPurchases.filter((p) => {
+    const filtered = businessPurchases.filter((p) => {
       if (purchaseLocationFilter !== 'all' && p.locationId !== purchaseLocationFilter) {
         return false;
       }
       if (purchaseStatusFilter !== 'all' && p.status !== purchaseStatusFilter) {
+        return false;
+      }
+      if (purchasePaymentFilter !== 'all' && p.paymentStatus !== purchasePaymentFilter) {
         return false;
       }
       if (!q) return true;
@@ -617,20 +608,105 @@ export const ProductManager: React.FC = () => {
       return p.items.some((item) => {
         const prd = state.products.find((prod) => prod.id === item.productId);
         return (
-          prd &&
-          (prd.name.toLowerCase().includes(q) || prd.sku.toLowerCase().includes(q))
+          item.productName?.toLowerCase().includes(q) ||
+          (prd &&
+            (prd.name.toLowerCase().includes(q) ||
+              prd.sku.toLowerCase().includes(q) ||
+              (prd.barcode && prd.barcode.toLowerCase().includes(q))))
         );
       });
+    });
+
+    return [...filtered].sort((a, b) => {
+      switch (purchaseSortBy) {
+        case 'date_asc':
+          return new Date(a.purchaseDate).getTime() - new Date(b.purchaseDate).getTime();
+        case 'amount_desc':
+          return (b.totalAmount || 0) - (a.totalAmount || 0);
+        case 'amount_asc':
+          return (a.totalAmount || 0) - (b.totalAmount || 0);
+        case 'due_desc':
+          return Math.max(0, b.totalAmount - b.paidAmount) - Math.max(0, a.totalAmount - a.paidAmount);
+        case 'ref_asc':
+          return (a.referenceNo || '').localeCompare(b.referenceNo || '', 'fr');
+        case 'date_desc':
+        default:
+          return new Date(b.purchaseDate).getTime() - new Date(a.purchaseDate).getTime();
+      }
     });
   }, [
     businessPurchases,
     purchaseLocationFilter,
     purchaseStatusFilter,
+    purchasePaymentFilter,
     purchaseSearchQuery,
+    purchaseSortBy,
     state.contacts,
     state.locations,
     state.products,
   ]);
+
+  const purchasesPagination = usePagination({
+    items: filteredBusinessPurchases,
+    initialPageSize: 20,
+    resetDeps: [
+      purchaseSearchQuery,
+      purchaseLocationFilter,
+      purchaseStatusFilter,
+      purchasePaymentFilter,
+      purchaseSortBy,
+      activeSubTab,
+      currentBusiness.id,
+    ],
+  });
+
+  useEffect(() => {
+    setSelectedPurchaseIds([]);
+  }, [currentBusiness.id]);
+
+  useEffect(() => {
+    const validIds = new Set(businessPurchases.map((p) => p.id));
+    setSelectedPurchaseIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [businessPurchases]);
+
+  const selectedPurchaseIdSet = useMemo(() => new Set(selectedPurchaseIds), [selectedPurchaseIds]);
+
+  const isAllPurchasePageSelected =
+    purchasesPagination.paginatedItems.length > 0 &&
+    purchasesPagination.paginatedItems.every((p) => selectedPurchaseIdSet.has(p.id));
+
+  const isSomePurchasePageSelected =
+    purchasesPagination.paginatedItems.some((p) => selectedPurchaseIdSet.has(p.id)) &&
+    !isAllPurchasePageSelected;
+
+  const handleToggleSelectPurchasePage = () => {
+    if (purchasesPagination.paginatedItems.length === 0) return;
+    const pageIds = new Set(purchasesPagination.paginatedItems.map((p) => p.id));
+    if (isAllPurchasePageSelected) {
+      setSelectedPurchaseIds((prev) => prev.filter((id) => !pageIds.has(id)));
+    } else {
+      const next = new Set(selectedPurchaseIds);
+      purchasesPagination.paginatedItems.forEach((p) => next.add(p.id));
+      setSelectedPurchaseIds(Array.from(next));
+    }
+  };
+
+  const handleToggleSelectPurchaseRow = (id: string) => {
+    setSelectedPurchaseIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleSelectAllFilteredPurchases = () => {
+    setSelectedPurchaseIds(filteredBusinessPurchases.map((p) => p.id));
+  };
+
+  const handleClearPurchaseSelection = () => {
+    setSelectedPurchaseIds([]);
+  };
 
   const purchaseKpis = useMemo(() => {
     let totalUnits = 0;
@@ -665,6 +741,7 @@ export const ProductManager: React.FC = () => {
           delimiter: ';',
           locationId: purchaseLocationFilter,
           statusFilter: purchaseStatusFilter,
+          paymentStatusFilter: purchasePaymentFilter,
           searchQuery: purchaseSearchQuery,
           currencySymbol: currentBusiness.currencySymbol,
         }
@@ -675,6 +752,31 @@ export const ProductManager: React.FC = () => {
       setTimeout(() => setBulkActionToast(null), 4000);
     } catch (err) {
       console.error('Erreur export CSV achats:', err);
+    }
+  };
+
+  const handleDirectExportSelectedPurchasesCSV = () => {
+    if (selectedPurchaseIds.length === 0) return;
+    try {
+      const businessProducts = state.products.filter((p) => p.businessId === currentBusiness.id);
+      const result = exportPurchasesToCSV(
+        businessPurchases,
+        state.contacts,
+        businessProducts,
+        businessLocations,
+        {
+          delimiter: ';',
+          purchaseIds: selectedPurchaseIds,
+          currencySymbol: currentBusiness.currencySymbol,
+          filename: `export_selection_${selectedPurchaseIds.length}_achats_${new Date().toISOString().split('T')[0]}`,
+        }
+      );
+      setBulkActionToast(
+        `${selectedPurchaseIds.length} bon(s) sélectionné(s) exporté(s) en CSV (${result.exportedRows} ligne(s)).`
+      );
+      setTimeout(() => setBulkActionToast(null), 4000);
+    } catch (err) {
+      console.error('Erreur export CSV sélection achats:', err);
     }
   };
 
@@ -689,7 +791,7 @@ export const ProductManager: React.FC = () => {
   };
 
   return (
-    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white">
+    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white overflow-x-clip">
       {/* Top Header & Sub-Tab Bar */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-900 p-4 rounded-2xl border border-slate-800">
         <div className="flex items-center space-x-3 min-w-0">
@@ -1054,7 +1156,10 @@ export const ProductManager: React.FC = () => {
           )}
 
           {/* Product Table */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+          <div
+            ref={catalogPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+          >
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs min-w-[960px]">
               <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
@@ -1290,86 +1395,22 @@ export const ProductManager: React.FC = () => {
               </table>
             </div>
 
-            {/* Pagination Bar (20 items/page) */}
-            <div className="bg-slate-950/90 px-4 py-3 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400">
-              <div className="flex items-center space-x-2">
-                <span>
-                  Affichage de{' '}
-                  <span className="font-bold text-slate-200">
-                    {totalProducts === 0 ? 0 : startIndex + 1}
-                  </span>{' '}
-                  à{' '}
-                  <span className="font-bold text-slate-200">{endIndex}</span>{' '}
-                  sur{' '}
-                  <span className="font-bold text-white">{totalProducts}</span>{' '}
-                  produit{totalProducts > 1 ? 's' : ''}
-                </span>
-                <span className="text-slate-700">•</span>
-                <span className="px-2 py-0.5 rounded-md bg-blue-950/80 text-blue-400 border border-blue-800/40 font-semibold text-[11px]">
-                  20 articles par page
-                </span>
-              </div>
-
-              {totalPages > 1 && (
-                <div className="flex items-center space-x-1 self-center sm:self-auto">
-                  <button
-                    onClick={() => setCurrentPage(1)}
-                    disabled={validCurrentPage === 1}
-                    className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                    title="Première page"
-                  >
-                    <ChevronsLeft className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                    disabled={validCurrentPage === 1}
-                    className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                    title="Page précédente"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-
-                  <div className="flex items-center space-x-1 px-1">
-                    {pageNumbers.map((page, idx) =>
-                      typeof page === 'number' ? (
-                        <button
-                          key={idx}
-                          onClick={() => setCurrentPage(page)}
-                          className={`min-w-8 h-8 px-2 rounded-lg text-xs font-bold transition-all ${
-                            validCurrentPage === page
-                              ? 'bg-blue-600 text-white shadow-sm'
-                              : 'bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-white'
-                          }`}
-                        >
-                          {page}
-                        </button>
-                      ) : (
-                        <span key={idx} className="px-1 text-slate-500 font-bold select-none">
-                          ...
-                        </span>
-                      )
-                    )}
-                  </div>
-
-                  <button
-                    onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                    disabled={validCurrentPage === totalPages}
-                    className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                    title="Page suivante"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => setCurrentPage(totalPages)}
-                    disabled={validCurrentPage === totalPages}
-                    className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                    title="Dernière page"
-                  >
-                    <ChevronsRight className="w-4 h-4" />
-                  </button>
-                </div>
-              )}
-            </div>
+            {/* Reusable Accessible Pagination */}
+            <Pagination
+              currentPage={catalogPagination.currentPage}
+              totalPages={catalogPagination.totalPages}
+              totalItems={catalogPagination.totalItems}
+              pageSize={catalogPagination.pageSize}
+              pageSizeOptions={catalogPagination.pageSizeOptions}
+              startIndex={catalogPagination.startIndex}
+              endIndex={catalogPagination.endIndex}
+              pageNumbers={catalogPagination.pageNumbers}
+              onPageChange={catalogPagination.goToPage}
+              onPageSizeChange={catalogPagination.changePageSize}
+              itemLabel="produit"
+              itemLabelPlural="produits"
+              accentColor="blue"
+            />
           </div>
         </div>
       )}
@@ -2008,8 +2049,11 @@ export const ProductManager: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => setShowPurchaseCsvExportModal(true)}
-                className="flex items-center space-x-1.5 px-3 min-h-[40px] bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl border border-slate-700 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                onClick={() => {
+                  setExportSelectedPurchasesOnly(false);
+                  setShowPurchaseCsvExportModal(true);
+                }}
+                className="flex items-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[40px] bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl border border-slate-700 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Sliders className="w-3.5 h-3.5 text-blue-400" />
                 <span>Paramètres &amp; Aperçu</span>
@@ -2018,7 +2062,7 @@ export const ProductManager: React.FC = () => {
               <button
                 type="button"
                 onClick={handleDownloadPurchaseTemplateCSV}
-                className="flex items-center space-x-1.5 px-3 min-h-[40px] bg-slate-800 hover:bg-slate-700 text-indigo-300 rounded-xl border border-slate-700 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                className="flex items-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[40px] bg-slate-800 hover:bg-slate-700 text-indigo-300 rounded-xl border border-slate-700 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
                 <span>Modèle CSV</span>
@@ -2030,51 +2074,52 @@ export const ProductManager: React.FC = () => {
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
               <div className="text-[11px] font-semibold text-slate-400">Bons d&apos;achat filtrés</div>
-              <div className="text-lg font-extrabold text-white mt-1">
+              <div className="text-lg font-extrabold text-white mt-1 tabular-nums">
                 {purchaseKpis.ordersCount}
               </div>
             </div>
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
               <div className="text-[11px] font-semibold text-slate-400">Unités approvisionnées</div>
-              <div className="text-lg font-extrabold text-blue-400 mt-1">
+              <div className="text-lg font-extrabold text-blue-400 mt-1 tabular-nums">
                 {purchaseKpis.totalUnits.toLocaleString('fr-FR')}
               </div>
             </div>
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
               <div className="text-[11px] font-semibold text-slate-400">Montant total achats</div>
-              <div className="text-lg font-extrabold text-emerald-400 mt-1">
+              <div className="text-lg font-extrabold text-emerald-400 mt-1 tabular-nums">
                 {purchaseKpis.totalAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
               </div>
             </div>
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
               <div className="text-[11px] font-semibold text-slate-400">Reste dû fournisseurs</div>
-              <div className="text-lg font-extrabold text-amber-400 mt-1">
+              <div className="text-lg font-extrabold text-amber-400 mt-1 tabular-nums">
                 {purchaseKpis.totalDue.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
               </div>
             </div>
           </div>
 
           {/* Filter Bar */}
-          <div className="flex flex-col lg:flex-row items-center justify-between gap-3 bg-slate-900 p-3 rounded-xl border border-slate-800">
-            <div className="relative flex-1 w-full">
-              <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-900 p-3 rounded-xl border border-slate-800">
+            <div className="relative flex-1 min-w-0 w-full">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
               <input
                 type="text"
                 placeholder="Rechercher par référence bon, fournisseur, produit ou SKU..."
                 value={purchaseSearchQuery}
                 onChange={(e) => setPurchaseSearchQuery(e.target.value)}
-                className="w-full bg-slate-800 text-white pl-9 pr-3 py-2 sm:py-1.5 rounded-lg border border-slate-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                aria-label="Rechercher dans les achats et approvisionnements"
+                className="w-full min-h-[44px] sm:min-h-[36px] bg-slate-800 text-white pl-9 pr-3 py-1.5 rounded-lg border border-slate-700 text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex items-center gap-2 w-full lg:w-auto">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:flex xl:flex-wrap items-center gap-2 w-full lg:w-auto">
               <div className="flex items-center gap-1.5 min-w-0">
                 <MapPin className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-                <span className="text-xs text-slate-400 font-semibold shrink-0">Magasin:</span>
                 <select
                   value={purchaseLocationFilter}
                   onChange={(e) => setPurchaseLocationFilter(e.target.value)}
-                  className="min-w-0 flex-1 lg:flex-initial bg-slate-800 border border-slate-700 text-white text-xs rounded-lg p-2 sm:p-1.5 font-semibold focus:outline-none"
+                  aria-label="Filtrer par magasin"
+                  className="min-w-0 flex-1 xl:flex-initial min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                 >
                   <option value="all">Tous les magasins</option>
                   {businessLocations.map((loc) => (
@@ -2085,28 +2130,148 @@ export const ProductManager: React.FC = () => {
                 </select>
               </div>
 
+              <select
+                value={purchaseStatusFilter}
+                onChange={(e) => setPurchaseStatusFilter(e.target.value as 'all' | PurchaseStatus)}
+                aria-label="Filtrer par statut de réception"
+                className="min-w-0 w-full xl:w-auto min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+              >
+                <option value="all">Réception : Tous</option>
+                <option value="received">Reçu (Stock crédité)</option>
+                <option value="pending">En attente</option>
+                <option value="ordered">Commandé</option>
+              </select>
+
+              <select
+                value={purchasePaymentFilter}
+                onChange={(e) => setPurchasePaymentFilter(e.target.value as 'all' | PaymentStatus)}
+                aria-label="Filtrer par statut de paiement"
+                className="min-w-0 w-full xl:w-auto min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+              >
+                <option value="all">Paiement : Tous</option>
+                <option value="paid">Payé</option>
+                <option value="partial">Partiel</option>
+                <option value="due">En attente / Dû</option>
+              </select>
+
               <div className="flex items-center gap-1.5 min-w-0">
-                <span className="text-xs text-slate-400 font-semibold shrink-0">Statut:</span>
+                <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                 <select
-                  value={purchaseStatusFilter}
-                  onChange={(e) => setPurchaseStatusFilter(e.target.value as 'all' | PurchaseStatus)}
-                  className="min-w-0 flex-1 lg:flex-initial bg-slate-800 border border-slate-700 text-white text-xs rounded-lg p-2 sm:p-1.5 font-semibold focus:outline-none"
+                  value={purchaseSortBy}
+                  onChange={(e) =>
+                    setPurchaseSortBy(
+                      e.target.value as
+                        | 'date_desc'
+                        | 'date_asc'
+                        | 'amount_desc'
+                        | 'amount_asc'
+                        | 'due_desc'
+                        | 'ref_asc'
+                    )
+                  }
+                  aria-label="Trier les bons d'achat"
+                  className="min-w-0 flex-1 xl:flex-initial min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-indigo-500 focus:outline-none"
                 >
-                  <option value="all">Tous les statuts</option>
-                  <option value="received">Reçu (Stock crédité)</option>
-                  <option value="pending">En attente</option>
-                  <option value="ordered">Commandé</option>
+                  <option value="date_desc">Plus récents</option>
+                  <option value="date_asc">Plus anciens</option>
+                  <option value="amount_desc">Total décroissant</option>
+                  <option value="amount_asc">Total croissant</option>
+                  <option value="due_desc">Reste dû décroissant</option>
+                  <option value="ref_asc">Référence A → Z</option>
                 </select>
               </div>
             </div>
           </div>
 
+          {/* Bulk Selection Banner for Purchases (Page vs All Filtered) */}
+          {selectedPurchaseIds.length > 0 && (
+            <div className="bg-indigo-950/60 border border-indigo-500/40 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-indigo-100">
+                <span className="font-bold tabular-nums">
+                  {selectedPurchaseIds.length} bon{selectedPurchaseIds.length > 1 ? "s d'achat sélectionnés" : " d'achat sélectionné"}
+                </span>
+                {isAllPurchasePageSelected &&
+                  filteredBusinessPurchases.length > purchasesPagination.paginatedItems.length &&
+                  selectedPurchaseIds.length < filteredBusinessPurchases.length && (
+                    <button
+                      type="button"
+                      onClick={handleSelectAllFilteredPurchases}
+                      className="px-2.5 py-1 min-h-[36px] sm:min-h-[28px] bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 rounded-lg border border-indigo-400/40 font-semibold transition-colors cursor-pointer"
+                    >
+                      Sélectionner tous les {filteredBusinessPurchases.length} bons filtrés
+                    </button>
+                  )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDirectExportSelectedPurchasesCSV}
+                  className="flex items-center space-x-1.5 px-3 min-h-[40px] sm:min-h-[32px] bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-lg transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span className="tabular-nums">
+                    Exporter sélection CSV ({selectedPurchaseIds.length})
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportSelectedPurchasesOnly(true);
+                    setShowPurchaseCsvExportModal(true);
+                  }}
+                  className="flex items-center space-x-1.5 px-3 min-h-[40px] sm:min-h-[32px] bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-lg border border-slate-700 transition-colors cursor-pointer"
+                >
+                  <Sliders className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>Options CSV sélection</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleClearPurchaseSelection}
+                  className="px-3 min-h-[40px] sm:min-h-[32px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 font-semibold rounded-lg border border-slate-700 transition-colors cursor-pointer"
+                >
+                  Tout désélectionner
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Purchases Table */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+          <div
+            ref={purchasesPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden"
+          >
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
+              <table className="w-full text-left border-collapse text-xs min-w-[860px]">
                 <thead>
                   <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 uppercase text-[10px] tracking-wider">
+                    <th className="py-3 px-2.5 w-10 text-center">
+                      <button
+                        type="button"
+                        onClick={handleToggleSelectPurchasePage}
+                        className="inline-flex items-center justify-center min-w-[32px] min-h-[32px] text-slate-300 hover:text-white cursor-pointer"
+                        aria-label={
+                          isAllPurchasePageSelected
+                            ? 'Désélectionner les achats de cette page'
+                            : 'Sélectionner les achats de cette page'
+                        }
+                        title={
+                          isAllPurchasePageSelected
+                            ? 'Désélectionner la page courante'
+                            : 'Sélectionner la page courante'
+                        }
+                      >
+                        {isAllPurchasePageSelected ? (
+                          <CheckSquare className="w-4 h-4 text-indigo-400" />
+                        ) : isSomePurchasePageSelected ? (
+                          <CheckSquare className="w-4 h-4 text-indigo-400/60" />
+                        ) : (
+                          <Square className="w-4 h-4 text-slate-500" />
+                        )}
+                      </button>
+                    </th>
                     <th className="py-3 px-3.5 font-bold">Référence</th>
                     <th className="py-3 px-3.5 font-bold">Date / Échéance</th>
                     <th className="py-3 px-3.5 font-bold">Fournisseur</th>
@@ -2119,11 +2284,12 @@ export const ProductManager: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/80">
-                  {filteredBusinessPurchases.map((purchase) => {
+                  {purchasesPagination.paginatedItems.map((purchase) => {
                     const supplier = state.contacts.find((c) => c.id === purchase.supplierId);
                     const loc = state.locations.find((l) => l.id === purchase.locationId);
                     const totalQty = purchase.items.reduce((s, i) => s + i.quantity, 0);
                     const dueAmount = Math.max(0, purchase.totalAmount - purchase.paidAmount);
+                    const isSelected = selectedPurchaseIdSet.has(purchase.id);
 
                     const firstItem = purchase.items[0];
                     const firstProd = firstItem
@@ -2131,11 +2297,30 @@ export const ProductManager: React.FC = () => {
                       : null;
 
                     return (
-                      <tr key={purchase.id} className="hover:bg-slate-800/40 transition-colors">
-                        <td className="py-3 px-3.5 font-bold text-white whitespace-nowrap">
+                      <tr
+                        key={purchase.id}
+                        className={`transition-colors ${
+                          isSelected ? 'bg-indigo-950/30 hover:bg-indigo-950/45' : 'hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <td className="py-3 px-2.5 text-center">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleSelectPurchaseRow(purchase.id)}
+                            className="inline-flex items-center justify-center min-w-[32px] min-h-[32px] text-slate-300 hover:text-white cursor-pointer"
+                            aria-label={`Sélectionner le bon ${purchase.referenceNo}`}
+                          >
+                            {isSelected ? (
+                              <CheckSquare className="w-4 h-4 text-indigo-400" />
+                            ) : (
+                              <Square className="w-4 h-4 text-slate-500" />
+                            )}
+                          </button>
+                        </td>
+                        <td className="py-3 px-3.5 font-bold text-white font-mono whitespace-nowrap">
                           {purchase.referenceNo}
                         </td>
-                        <td className="py-3 px-3.5 text-slate-300 whitespace-nowrap">
+                        <td className="py-3 px-3.5 text-slate-300 whitespace-nowrap tabular-nums">
                           <div>{new Date(purchase.purchaseDate).toLocaleDateString('fr-FR')}</div>
                           {purchase.paymentDueDate && (
                             <div className="text-[10px] text-slate-500">
@@ -2151,21 +2336,21 @@ export const ProductManager: React.FC = () => {
                         </td>
                         <td className="py-3 px-3.5 text-slate-300">
                           <div className="font-medium text-white truncate max-w-[220px]">
-                            {firstProd?.name || 'Produit'}
+                            {firstProd?.name || firstItem?.productName || 'Produit'}
                             {purchase.items.length > 1 && (
                               <span className="text-indigo-400 font-bold ml-1">
                                 +{purchase.items.length - 1} autre{purchase.items.length - 1 > 1 ? 's' : ''}
                               </span>
                             )}
                           </div>
-                          <div className="text-[10px] text-slate-500">
+                          <div className="text-[10px] text-slate-500 tabular-nums">
                             {purchase.items.length} ligne(s) • {totalQty} unité(s)
                           </div>
                         </td>
-                        <td className="py-3 px-3.5 text-right font-bold text-white whitespace-nowrap">
+                        <td className="py-3 px-3.5 text-right font-bold text-white whitespace-nowrap tabular-nums">
                           {purchase.totalAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
                         </td>
-                        <td className="py-3 px-3.5 text-right whitespace-nowrap">
+                        <td className="py-3 px-3.5 text-right whitespace-nowrap tabular-nums">
                           <div className="text-emerald-400 font-semibold">
                             {purchase.paidAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
                           </div>
@@ -2215,7 +2400,7 @@ export const ProductManager: React.FC = () => {
 
                   {filteredBusinessPurchases.length === 0 && (
                     <tr>
-                      <td colSpan={9} className="py-10 text-center text-slate-500">
+                      <td colSpan={10} className="py-10 text-center text-slate-500">
                         <div className="flex flex-col items-center space-y-2">
                           <ShoppingBag className="w-8 h-8 text-slate-600" />
                           <p className="text-xs font-medium">
@@ -2237,6 +2422,22 @@ export const ProductManager: React.FC = () => {
                 </tbody>
               </table>
             </div>
+
+            <Pagination
+              currentPage={purchasesPagination.currentPage}
+              totalPages={purchasesPagination.totalPages}
+              totalItems={purchasesPagination.totalItems}
+              pageSize={purchasesPagination.pageSize}
+              pageSizeOptions={purchasesPagination.pageSizeOptions}
+              startIndex={purchasesPagination.startIndex}
+              endIndex={purchasesPagination.endIndex}
+              pageNumbers={purchasesPagination.pageNumbers}
+              onPageChange={purchasesPagination.goToPage}
+              onPageSizeChange={purchasesPagination.changePageSize}
+              itemLabel="bon d'achat"
+              itemLabelPlural="bons d'achat"
+              accentColor="indigo"
+            />
           </div>
         </div>
       )}
@@ -3234,10 +3435,19 @@ export const ProductManager: React.FC = () => {
       {/* PURCHASES & SUPPLIES CSV EXPORT MODAL */}
       <PurchaseCsvExportModal
         isOpen={showPurchaseCsvExportModal}
-        onClose={() => setShowPurchaseCsvExportModal(false)}
+        onClose={() => {
+          setShowPurchaseCsvExportModal(false);
+          setExportSelectedPurchasesOnly(false);
+        }}
         initialLocationId={purchaseLocationFilter}
         initialSearchQuery={purchaseSearchQuery}
         initialStatusFilter={purchaseStatusFilter}
+        initialPaymentStatusFilter={purchasePaymentFilter}
+        selectedPurchaseIds={
+          exportSelectedPurchasesOnly && selectedPurchaseIds.length > 0
+            ? selectedPurchaseIds
+            : undefined
+        }
       />
 
       {/* QUICK PRICE MODIFIER MODAL */}
@@ -3641,20 +3851,47 @@ export const ProductManager: React.FC = () => {
 
       {/* BULK TOAST NOTIFICATION */}
       {bulkActionToast && (
-        <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:right-6 sm:bottom-6 z-50 flex items-center justify-between sm:justify-start space-x-3 bg-rose-950 border border-rose-500 text-white px-4 py-3 rounded-xl shadow-2xl animate-in slide-in-from-bottom-2">
+        <div
+          className={`fixed bottom-4 left-4 right-4 sm:left-auto sm:right-6 sm:bottom-6 z-50 flex items-center justify-between sm:justify-start space-x-3 border text-white px-4 py-3 rounded-xl shadow-2xl animate-in slide-in-from-bottom-2 ${
+            bulkActionToast.toLowerCase().includes('supprim')
+              ? 'bg-rose-950 border-rose-500'
+              : 'bg-emerald-950 border-emerald-500'
+          }`}
+        >
           <div className="flex items-center space-x-3 min-w-0">
-            <div className="p-1.5 bg-rose-500 rounded-lg text-slate-950 shrink-0">
+            <div
+              className={`p-1.5 rounded-lg text-slate-950 shrink-0 ${
+                bulkActionToast.toLowerCase().includes('supprim')
+                  ? 'bg-rose-500'
+                  : 'bg-emerald-500'
+              }`}
+            >
               <CheckCircle2 className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <div className="font-bold text-xs text-rose-200">Suppression groupée effectuée</div>
+              <div
+                className={`font-bold text-xs ${
+                  bulkActionToast.toLowerCase().includes('supprim')
+                    ? 'text-rose-200'
+                    : 'text-emerald-200'
+                }`}
+              >
+                {bulkActionToast.toLowerCase().includes('supprim')
+                  ? 'Action groupée effectuée'
+                  : 'Opération terminée'}
+              </div>
               <div className="text-[11px] text-slate-300 truncate">{bulkActionToast}</div>
             </div>
           </div>
           <button
             type="button"
             onClick={() => setBulkActionToast(null)}
-            className="text-rose-400 hover:text-white ml-2 p-1 cursor-pointer shrink-0"
+            className={`ml-2 p-1 cursor-pointer shrink-0 ${
+              bulkActionToast.toLowerCase().includes('supprim')
+                ? 'text-rose-400 hover:text-white'
+                : 'text-emerald-400 hover:text-white'
+            }`}
+            aria-label="Fermer la notification"
           >
             <X className="w-4 h-4" />
           </button>

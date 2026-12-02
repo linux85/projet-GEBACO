@@ -44,6 +44,8 @@ import {
   ArrowDownToLine,
 } from 'lucide-react';
 import { InventoryDataExportView } from './InventoryDataExportView';
+import { usePagination } from '../../hooks/usePagination';
+import { Pagination } from '../common/Pagination';
 
 export const StockInventoryManager: React.FC = () => {
   const {
@@ -304,6 +306,18 @@ export const StockInventoryManager: React.FC = () => {
     });
   }, [activeInventory, countSearch, countFilter]);
 
+  const campaignsPagination = usePagination({
+    items: businessInventories,
+    initialPageSize: 20,
+    resetDeps: [searchFilter, statusFilter, locationFilter, activeTab, currentBusiness.id],
+  });
+
+  const countItemsPagination = usePagination({
+    items: filteredCountItems,
+    initialPageSize: 20,
+    resetDeps: [countSearch, countFilter, selectedInventoryId, activeTab],
+  });
+
   // Export inventory to CSV
   const handleExportCSV = (inv: StockInventory) => {
     const loc = state.locations.find((l) => l.id === inv.locationId)?.name || 'Magasin';
@@ -334,7 +348,7 @@ export const StockInventoryManager: React.FC = () => {
   };
 
   return (
-    <div className="p-4 sm:p-6 space-y-6 max-w-7xl mx-auto">
+    <div className="p-3 sm:p-6 space-y-6 max-w-7xl mx-auto overflow-x-clip">
       {/* HEADER SECTION */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-900/80 p-5 rounded-2xl border border-slate-800 backdrop-blur">
         <div className="space-y-1">
@@ -557,9 +571,12 @@ export const StockInventoryManager: React.FC = () => {
           </div>
 
           {/* INVENTORIES TABLE */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
+          <div
+            ref={campaignsPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl"
+          >
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs text-slate-300">
+              <table className="w-full text-left text-xs text-slate-300 min-w-[880px]">
                 <thead className="bg-slate-950/70 text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800 text-[10px]">
                   <tr>
                     <th className="p-3.5">Réf & Titre</th>
@@ -575,7 +592,7 @@ export const StockInventoryManager: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
-                  {businessInventories.map((inv) => {
+                  {campaignsPagination.paginatedItems.map((inv) => {
                     const loc = state.locations.find((l) => l.id === inv.locationId);
                     const countedCount = inv.items.filter((i) => i.isCounted).length;
                     const progressPercent =
@@ -786,6 +803,22 @@ export const StockInventoryManager: React.FC = () => {
                 </tbody>
               </table>
             </div>
+
+            <Pagination
+              currentPage={campaignsPagination.currentPage}
+              totalPages={campaignsPagination.totalPages}
+              totalItems={campaignsPagination.totalItems}
+              pageSize={campaignsPagination.pageSize}
+              pageSizeOptions={campaignsPagination.pageSizeOptions}
+              startIndex={campaignsPagination.startIndex}
+              endIndex={campaignsPagination.endIndex}
+              pageNumbers={campaignsPagination.pageNumbers}
+              onPageChange={campaignsPagination.goToPage}
+              onPageSizeChange={campaignsPagination.changePageSize}
+              itemLabel="inventaire"
+              itemLabelPlural="inventaires"
+              accentColor="blue"
+            />
           </div>
         </div>
       )}
@@ -1033,9 +1066,12 @@ export const StockInventoryManager: React.FC = () => {
           </div>
 
           {/* COUNT ITEMS TABLE */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
+          <div
+            ref={countItemsPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl"
+          >
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs text-slate-300">
+              <table className="w-full text-left text-xs text-slate-300 min-w-[920px]">
                 <thead className="bg-slate-950 text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800 text-[10px]">
                   <tr>
                     <th className="p-3.5">Article & Déclinaison</th>
@@ -1057,7 +1093,14 @@ export const StockInventoryManager: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
-                  {filteredCountItems.map((item) => {
+                  {countItemsPagination.totalItems === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="p-8 text-center text-slate-500">
+                        Aucun article correspondant dans cette feuille de comptage.
+                      </td>
+                    </tr>
+                  ) : (
+                    countItemsPagination.paginatedItems.map((item) => {
                     const isCompleted = activeInventory.status === 'completed';
                     const hasCount = item.physicalQty !== null;
                     const isMatching = hasCount && item.varianceQty === 0;
@@ -1221,10 +1264,27 @@ export const StockInventoryManager: React.FC = () => {
                         </td>
                       </tr>
                     );
-                  })}
+                  })
+                  )}
                 </tbody>
               </table>
             </div>
+
+            <Pagination
+              currentPage={countItemsPagination.currentPage}
+              totalPages={countItemsPagination.totalPages}
+              totalItems={countItemsPagination.totalItems}
+              pageSize={countItemsPagination.pageSize}
+              pageSizeOptions={countItemsPagination.pageSizeOptions}
+              startIndex={countItemsPagination.startIndex}
+              endIndex={countItemsPagination.endIndex}
+              pageNumbers={countItemsPagination.pageNumbers}
+              onPageChange={countItemsPagination.goToPage}
+              onPageSizeChange={countItemsPagination.changePageSize}
+              itemLabel="article"
+              itemLabelPlural="articles"
+              accentColor="blue"
+            />
           </div>
         </div>
       )}

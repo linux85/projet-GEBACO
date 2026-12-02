@@ -32,9 +32,11 @@ export interface PurchaseCSVExportRow {
 export interface PurchaseCSVExportOptions {
   filename?: string;
   delimiter?: ';' | ',';
+  purchaseIds?: string[]; // Export specific selected purchase IDs if provided
   locationId?: string; // 'all' or specific location id
   supplierId?: string; // 'all' or specific supplier id
   statusFilter?: 'all' | PurchaseStatus;
+  paymentStatusFilter?: 'all' | PaymentStatus;
   startDate?: string;
   endDate?: string;
   searchQuery?: string;
@@ -296,20 +298,27 @@ export function buildPurchaseCSVExportRows(
   options: PurchaseCSVExportOptions = {}
 ): { rows: PurchaseCSVExportRow[]; filteredPurchases: Purchase[] } {
   const {
+    purchaseIds,
     locationId = 'all',
     supplierId = 'all',
     statusFilter = 'all',
+    paymentStatusFilter = 'all',
     startDate = '',
     endDate = '',
     searchQuery = '',
   } = options;
 
+  const purchaseIdSet = purchaseIds && purchaseIds.length > 0 ? new Set(purchaseIds) : null;
   const q = searchQuery.trim().toLowerCase();
 
   const filteredPurchases = purchases.filter((p) => {
+    if (purchaseIdSet) {
+      return purchaseIdSet.has(p.id);
+    }
     if (locationId !== 'all' && p.locationId !== locationId) return false;
     if (supplierId !== 'all' && p.supplierId !== supplierId) return false;
     if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+    if (paymentStatusFilter !== 'all' && p.paymentStatus !== paymentStatusFilter) return false;
     if (startDate && p.purchaseDate && p.purchaseDate < startDate) return false;
     if (endDate && p.purchaseDate && p.purchaseDate > endDate) return false;
 

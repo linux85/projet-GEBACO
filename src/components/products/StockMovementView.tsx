@@ -25,6 +25,8 @@ import {
 } from 'lucide-react';
 import { StockAdjustmentModal } from './StockAdjustmentModal';
 import { StockTransferModal } from './StockTransferModal';
+import { usePagination } from '../../hooks/usePagination';
+import { Pagination } from '../common/Pagination';
 
 export const StockMovementView: React.FC = () => {
   const {
@@ -311,8 +313,45 @@ export const StockMovementView: React.FC = () => {
     return true;
   });
 
+  // Filtered Inter-Store Transfers
+  const filteredTransfers = businessTransfers.filter((t) => {
+    if (searchQuery) {
+      const q = searchQuery.toLowerCase();
+      const p = businessProducts.find((prod) => prod.id === t.productId);
+      return (
+        t.referenceNo.toLowerCase().includes(q) ||
+        (p && p.name.toLowerCase().includes(q))
+      );
+    }
+    return true;
+  });
+
+  const matrixPagination = usePagination({
+    items: filteredProducts,
+    initialPageSize: 20,
+    resetDeps: [searchQuery, activeTab, currentBusiness.id],
+  });
+
+  const transfersPagination = usePagination({
+    items: filteredTransfers,
+    initialPageSize: 20,
+    resetDeps: [searchQuery, activeTab, currentBusiness.id],
+  });
+
+  const auditPagination = usePagination({
+    items: filteredMovements,
+    initialPageSize: 20,
+    resetDeps: [searchQuery, movementTypeFilter, activeTab, currentBusiness.id],
+  });
+
+  const adjustmentsPagination = usePagination({
+    items: businessAdjustments,
+    initialPageSize: 20,
+    resetDeps: [activeTab, currentBusiness.id],
+  });
+
   return (
-    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white">
+    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white overflow-x-clip">
       {/* Header Banner */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-800 shadow-sm">
         <div className="flex items-center space-x-3.5 min-w-0">
@@ -458,7 +497,10 @@ export const StockMovementView: React.FC = () => {
             </div>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+          <div
+            ref={matrixPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+          >
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs min-w-[680px]">
               <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
@@ -476,7 +518,14 @@ export const StockMovementView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
-                {filteredProducts.map((prd) => {
+                {matrixPagination.totalItems === 0 ? (
+                  <tr>
+                    <td colSpan={4 + businessLocations.length} className="p-8 text-center text-slate-500">
+                      Aucun produit trouvé.
+                    </td>
+                  </tr>
+                ) : (
+                  matrixPagination.paginatedItems.map((prd) => {
                   const totalStock = (Object.values(prd.locationStock) as number[]).reduce((a, b) => a + b, 0);
 
                   return (
@@ -550,10 +599,27 @@ export const StockMovementView: React.FC = () => {
                       </td>
                     </tr>
                   );
-                })}
+                })
+                )}
               </tbody>
               </table>
             </div>
+
+            <Pagination
+              currentPage={matrixPagination.currentPage}
+              totalPages={matrixPagination.totalPages}
+              totalItems={matrixPagination.totalItems}
+              pageSize={matrixPagination.pageSize}
+              pageSizeOptions={matrixPagination.pageSizeOptions}
+              startIndex={matrixPagination.startIndex}
+              endIndex={matrixPagination.endIndex}
+              pageNumbers={matrixPagination.pageNumbers}
+              onPageChange={matrixPagination.goToPage}
+              onPageSizeChange={matrixPagination.changePageSize}
+              itemLabel="produit"
+              itemLabelPlural="produits"
+              accentColor="blue"
+            />
           </div>
         </div>
       )}
@@ -585,7 +651,10 @@ export const StockMovementView: React.FC = () => {
             </button>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+          <div
+            ref={transfersPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+          >
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs min-w-[820px]">
               <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
@@ -602,26 +671,14 @@ export const StockMovementView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
-                {businessTransfers.length === 0 ? (
+                {transfersPagination.totalItems === 0 ? (
                   <tr>
                     <td colSpan={9} className="p-8 text-center text-slate-500">
                       Aucun transfert de stock enregistré.
                     </td>
                   </tr>
                 ) : (
-                  businessTransfers
-                    .filter((t) => {
-                      if (searchQuery) {
-                        const q = searchQuery.toLowerCase();
-                        const p = businessProducts.find((prod) => prod.id === t.productId);
-                        return (
-                          t.referenceNo.toLowerCase().includes(q) ||
-                          (p && p.name.toLowerCase().includes(q))
-                        );
-                      }
-                      return true;
-                    })
-                    .map((trf) => {
+                  transfersPagination.paginatedItems.map((trf) => {
                       const srcLoc = businessLocations.find((l) => l.id === trf.fromLocationId);
                       const destLoc = businessLocations.find((l) => l.id === trf.toLocationId);
                       const prod = businessProducts.find((p) => p.id === trf.productId);
@@ -714,6 +771,22 @@ export const StockMovementView: React.FC = () => {
               </tbody>
               </table>
             </div>
+
+            <Pagination
+              currentPage={transfersPagination.currentPage}
+              totalPages={transfersPagination.totalPages}
+              totalItems={transfersPagination.totalItems}
+              pageSize={transfersPagination.pageSize}
+              pageSizeOptions={transfersPagination.pageSizeOptions}
+              startIndex={transfersPagination.startIndex}
+              endIndex={transfersPagination.endIndex}
+              pageNumbers={transfersPagination.pageNumbers}
+              onPageChange={transfersPagination.goToPage}
+              onPageSizeChange={transfersPagination.changePageSize}
+              itemLabel="transfert"
+              itemLabelPlural="transferts"
+              accentColor="blue"
+            />
           </div>
         </div>
       )}
@@ -748,7 +821,10 @@ export const StockMovementView: React.FC = () => {
             </div>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+          <div
+            ref={auditPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+          >
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs min-w-[740px]">
               <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
@@ -762,7 +838,14 @@ export const StockMovementView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
-                {filteredMovements.map((mv) => {
+                {auditPagination.totalItems === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="p-8 text-center text-slate-500">
+                      Aucun mouvement de stock trouvé.
+                    </td>
+                  </tr>
+                ) : (
+                  auditPagination.paginatedItems.map((mv) => {
                   const isIn = mv.category === 'in';
                   const isOut = mv.category === 'out';
                   const isTrf = mv.category === 'transfer';
@@ -837,10 +920,27 @@ export const StockMovementView: React.FC = () => {
                       </td>
                     </tr>
                   );
-                })}
+                })
+                )}
               </tbody>
               </table>
             </div>
+
+            <Pagination
+              currentPage={auditPagination.currentPage}
+              totalPages={auditPagination.totalPages}
+              totalItems={auditPagination.totalItems}
+              pageSize={auditPagination.pageSize}
+              pageSizeOptions={auditPagination.pageSizeOptions}
+              startIndex={auditPagination.startIndex}
+              endIndex={auditPagination.endIndex}
+              pageNumbers={auditPagination.pageNumbers}
+              onPageChange={auditPagination.goToPage}
+              onPageSizeChange={auditPagination.changePageSize}
+              itemLabel="mouvement"
+              itemLabelPlural="mouvements"
+              accentColor="blue"
+            />
           </div>
         </div>
       )}
@@ -855,7 +955,10 @@ export const StockMovementView: React.FC = () => {
             </div>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+          <div
+            ref={adjustmentsPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+          >
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs min-w-[760px]">
               <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
@@ -870,14 +973,14 @@ export const StockMovementView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
-                {businessAdjustments.length === 0 ? (
+                {adjustmentsPagination.totalItems === 0 ? (
                   <tr>
                     <td colSpan={7} className="p-8 text-center text-slate-500">
                       Aucun ajustement de stock enregistré.
                     </td>
                   </tr>
                 ) : (
-                  businessAdjustments.map((adj) => {
+                  adjustmentsPagination.paginatedItems.map((adj) => {
                     const loc = businessLocations.find((l) => l.id === adj.locationId);
                     const prod = businessProducts.find((p) => p.id === adj.productId);
 
@@ -935,6 +1038,22 @@ export const StockMovementView: React.FC = () => {
               </tbody>
               </table>
             </div>
+
+            <Pagination
+              currentPage={adjustmentsPagination.currentPage}
+              totalPages={adjustmentsPagination.totalPages}
+              totalItems={adjustmentsPagination.totalItems}
+              pageSize={adjustmentsPagination.pageSize}
+              pageSizeOptions={adjustmentsPagination.pageSizeOptions}
+              startIndex={adjustmentsPagination.startIndex}
+              endIndex={adjustmentsPagination.endIndex}
+              pageNumbers={adjustmentsPagination.pageNumbers}
+              onPageChange={adjustmentsPagination.goToPage}
+              onPageSizeChange={adjustmentsPagination.changePageSize}
+              itemLabel="ajustement"
+              itemLabelPlural="ajustements"
+              accentColor="blue"
+            />
           </div>
         </div>
       )}

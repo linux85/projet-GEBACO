@@ -25,6 +25,8 @@ import {
   Tooltip,
   CartesianGrid,
 } from 'recharts';
+import { usePagination } from '../../hooks/usePagination';
+import { Pagination } from '../common/Pagination';
 
 export const ReportManager: React.FC = () => {
   const { state, currentBusiness } = useERP();
@@ -71,6 +73,12 @@ export const ReportManager: React.FC = () => {
     return true;
   });
 
+  const trendingPagination = usePagination({
+    items: trendingProducts,
+    initialPageSize: 20,
+    resetDeps: [filterCategory, filterBrand, activeReportTab, currentBusiness.id],
+  });
+
   const chartData = [
     { name: 'Ventes', Montant: totalSales },
     { name: 'Achats', Montant: totalPurchases },
@@ -79,7 +87,7 @@ export const ReportManager: React.FC = () => {
   ];
 
   return (
-    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white">
+    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white overflow-x-clip">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-900 p-4 rounded-2xl border border-slate-800">
         <div className="flex items-center space-x-3 min-w-0">
@@ -249,21 +257,21 @@ export const ReportManager: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="p-4 bg-slate-800 rounded-xl border border-slate-700">
               <span className="text-xs text-slate-400 font-bold uppercase">TVA Collectée (Ventes)</span>
-              <div className="text-lg font-black text-emerald-400 mt-1">
+              <div className="text-lg font-black text-emerald-400 mt-1 tabular-nums">
                 {totalSalesTax.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
               </div>
             </div>
 
             <div className="p-4 bg-slate-800 rounded-xl border border-slate-700">
               <span className="text-xs text-slate-400 font-bold uppercase">TVA Déductible (Achats)</span>
-              <div className="text-lg font-black text-blue-400 mt-1">
+              <div className="text-lg font-black text-blue-400 mt-1 tabular-nums">
                 {totalPurchasesTax.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
               </div>
             </div>
 
             <div className="p-4 bg-slate-800 rounded-xl border border-slate-700">
               <span className="text-xs text-slate-400 font-bold uppercase">Solde Fiscal à Reverser</span>
-              <div className="text-lg font-black text-amber-400 mt-1">
+              <div className="text-lg font-black text-amber-400 mt-1 tabular-nums">
                 {netTaxBalance.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
               </div>
             </div>
@@ -279,7 +287,8 @@ export const ReportManager: React.FC = () => {
             <select
               value={filterCategory}
               onChange={(e) => setFilterCategory(e.target.value)}
-              className="bg-slate-800 border border-slate-700 text-white rounded p-1.5 font-semibold"
+              aria-label="Filtrer par catégorie"
+              className="min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white rounded-lg px-2.5 py-1.5 font-semibold"
             >
               <option value="all">Toutes Catégories</option>
               {state.categories
@@ -294,7 +303,8 @@ export const ReportManager: React.FC = () => {
             <select
               value={filterBrand}
               onChange={(e) => setFilterBrand(e.target.value)}
-              className="bg-slate-800 border border-slate-700 text-white rounded p-1.5 font-semibold"
+              aria-label="Filtrer par marque"
+              className="min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white rounded-lg px-2.5 py-1.5 font-semibold"
             >
               <option value="all">Toutes Marques</option>
               {state.brands
@@ -307,7 +317,10 @@ export const ReportManager: React.FC = () => {
             </select>
           </div>
 
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden">
+          <div
+            ref={trendingPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden"
+          >
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs min-w-[520px]">
                 <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
@@ -319,22 +332,46 @@ export const ReportManager: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800">
-                  {trendingProducts.map((p) => {
-                    const stockSum = (Object.values(p.locationStock) as number[]).reduce((a, b) => a + b, 0);
-                    return (
-                      <tr key={p.id}>
-                        <td className="p-3 font-bold text-white">{p.name}</td>
-                        <td className="p-3 font-mono text-slate-400">{p.sku}</td>
-                        <td className="p-3 text-right font-extrabold text-emerald-400 tabular-nums">
-                          {p.sellingPrice.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
-                        </td>
-                        <td className="p-3 text-center font-bold text-slate-200 tabular-nums">{stockSum}</td>
-                      </tr>
-                    );
-                  })}
+                  {trendingPagination.totalItems === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="p-8 text-center text-slate-500">
+                        Aucun produit trouvé pour ces filtres.
+                      </td>
+                    </tr>
+                  ) : (
+                    trendingPagination.paginatedItems.map((p) => {
+                      const stockSum = (Object.values(p.locationStock) as number[]).reduce((a, b) => a + b, 0);
+                      return (
+                        <tr key={p.id} className="hover:bg-slate-800/40 transition-colors">
+                          <td className="p-3 font-bold text-white">{p.name}</td>
+                          <td className="p-3 font-mono text-slate-400">{p.sku}</td>
+                          <td className="p-3 text-right font-extrabold text-emerald-400 tabular-nums">
+                            {p.sellingPrice.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
+                          </td>
+                          <td className="p-3 text-center font-bold text-slate-200 tabular-nums">{stockSum}</td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
+
+            <Pagination
+              currentPage={trendingPagination.currentPage}
+              totalPages={trendingPagination.totalPages}
+              totalItems={trendingPagination.totalItems}
+              pageSize={trendingPagination.pageSize}
+              pageSizeOptions={trendingPagination.pageSizeOptions}
+              startIndex={trendingPagination.startIndex}
+              endIndex={trendingPagination.endIndex}
+              pageNumbers={trendingPagination.pageNumbers}
+              onPageChange={trendingPagination.goToPage}
+              onPageSizeChange={trendingPagination.changePageSize}
+              itemLabel="produit"
+              itemLabelPlural="produits"
+              accentColor="blue"
+            />
           </div>
         </div>
       )}

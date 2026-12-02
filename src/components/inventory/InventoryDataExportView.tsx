@@ -34,6 +34,8 @@ import {
 import { Product, Sale, SaleItem } from '../../types';
 import { ProductImportModal } from '../products/ProductImportModal';
 import { ProductExportModal } from '../products/ProductExportModal';
+import { usePagination } from '../../hooks/usePagination';
+import { Pagination } from '../common/Pagination';
 
 // Helper to safely calculate stock counts across locations
 const getStockSum = (locationStock?: Record<string, number>, locFilter: string = 'all'): number => {
@@ -268,6 +270,38 @@ export const InventoryDataExportView: React.FC<InventoryDataExportViewProps> = (
       totalItemsSold,
     };
   }, [filteredSales]);
+
+  const productPreviewPagination = usePagination({
+    items: filteredProducts,
+    initialPageSize: 20,
+    resetDeps: [
+      productLocationFilter,
+      productCategoryFilter,
+      productBrandFilter,
+      productStockStatusFilter,
+      productSearch,
+      activeExportType,
+      currentBusiness.id,
+    ],
+  });
+
+  const salesPreviewPagination = usePagination({
+    items: filteredSales,
+    initialPageSize: 20,
+    resetDeps: [
+      salesDatePreset,
+      salesStartDate,
+      salesEndDate,
+      salesLocationFilter,
+      salesPaymentStatusFilter,
+      salesPaymentMethodFilter,
+      salesSaleStatusFilter,
+      salesCustomerFilter,
+      salesSearch,
+      activeExportType,
+      currentBusiness.id,
+    ],
+  });
 
   // Currency helper
   const formatMoney = (amount: number) => {
@@ -801,23 +835,28 @@ export const InventoryDataExportView: React.FC<InventoryDataExportViewProps> = (
           </div>
 
           {/* PRODUCT PREVIEW TABLE */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
+          <div
+            ref={productPreviewPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl"
+          >
             <div className="p-3 bg-slate-950/70 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="text-xs font-bold text-slate-300 flex items-center space-x-2">
                 <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
-                <span>Aperçu des données prêtes à l'exportation ({filteredProducts.length} articles)</span>
+                <span className="tabular-nums">
+                  Aperçu des données prêtes à l'exportation ({filteredProducts.length} articles)
+                </span>
               </div>
               <div className="flex items-center space-x-2">
                 <button
                   onClick={handleExportProductsCSV}
-                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors border border-slate-700"
+                  className="px-2.5 py-1.5 min-h-[38px] sm:min-h-[30px] bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors border border-slate-700"
                 >
                   <FileText className="w-3.5 h-3.5 text-blue-400" />
                   <span>CSV</span>
                 </button>
                 <button
                   onClick={handleExportProductsExcel}
-                  className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors shadow-sm"
+                  className="px-3 py-1.5 min-h-[38px] sm:min-h-[30px] bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors shadow-sm"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>Excel (.xlsx)</span>
@@ -825,9 +864,9 @@ export const InventoryDataExportView: React.FC<InventoryDataExportViewProps> = (
               </div>
             </div>
 
-            <div className="overflow-x-auto max-h-96">
-              <table className="w-full text-left text-xs text-slate-300">
-                <thead className="bg-slate-950 text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800 text-[10px] sticky top-0">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-300 min-w-[760px]">
+                <thead className="bg-slate-950 text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800 text-[10px]">
                   <tr>
                     <th className="p-3">Article</th>
                     <th className="p-3">SKU</th>
@@ -840,58 +879,76 @@ export const InventoryDataExportView: React.FC<InventoryDataExportViewProps> = (
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
-                  {filteredProducts.slice(0, 15).map((p) => {
-                    const category = state.categories.find((c) => c.id === p.categoryId)?.name || 'Général';
-                    const stock = getProductTotalStock(p, productLocationFilter);
-                    const valAchat = stock * p.purchasePrice;
+                  {productPreviewPagination.totalItems === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="p-8 text-center text-slate-500">
+                        Aucun article trouvé avec ces filtres.
+                      </td>
+                    </tr>
+                  ) : (
+                    productPreviewPagination.paginatedItems.map((p) => {
+                      const category = state.categories.find((c) => c.id === p.categoryId)?.name || 'Général';
+                      const stock = getProductTotalStock(p, productLocationFilter);
+                      const valAchat = stock * p.purchasePrice;
 
-                    return (
-                      <tr key={p.id} className="hover:bg-slate-800/40">
-                        <td className="p-3">
-                          <div className="font-bold text-white">{p.name}</div>
-                          {p.type === 'variable' && (
-                            <div className="text-[10px] text-blue-400">
-                              {p.variations?.length || 0} déclinaison(s)
-                            </div>
-                          )}
-                        </td>
-                        <td className="p-3 font-mono text-slate-300">{p.sku}</td>
-                        <td className="p-3 text-slate-400">{category}</td>
-                        <td className="p-3 text-right font-mono text-slate-300">
-                          {formatMoney(p.purchasePrice)}
-                        </td>
-                        <td className="p-3 text-right font-mono font-semibold text-white">
-                          {formatMoney(p.sellingPrice)}
-                        </td>
-                        <td className="p-3 text-center font-bold font-mono text-blue-300">{stock}</td>
-                        <td className="p-3 text-right font-mono font-semibold text-emerald-400">
-                          {formatMoney(valAchat)}
-                        </td>
-                        <td className="p-3 text-center">
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              stock <= 0
-                                ? 'bg-rose-950 text-rose-300 border border-rose-800'
-                                : stock <= p.alertQuantity
-                                ? 'bg-amber-950 text-amber-300 border border-amber-800'
-                                : 'bg-emerald-950 text-emerald-300 border border-emerald-800'
-                            }`}
-                          >
-                            {stock <= 0 ? 'Rupture' : stock <= p.alertQuantity ? 'Alerte' : 'Ok'}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                      return (
+                        <tr key={p.id} className="hover:bg-slate-800/40">
+                          <td className="p-3">
+                            <div className="font-bold text-white">{p.name}</div>
+                            {p.type === 'variable' && (
+                              <div className="text-[10px] text-blue-400">
+                                {p.variations?.length || 0} déclinaison(s)
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-3 font-mono text-slate-300">{p.sku}</td>
+                          <td className="p-3 text-slate-400">{category}</td>
+                          <td className="p-3 text-right font-mono text-slate-300 tabular-nums">
+                            {formatMoney(p.purchasePrice)}
+                          </td>
+                          <td className="p-3 text-right font-mono font-semibold text-white tabular-nums">
+                            {formatMoney(p.sellingPrice)}
+                          </td>
+                          <td className="p-3 text-center font-bold font-mono text-blue-300 tabular-nums">{stock}</td>
+                          <td className="p-3 text-right font-mono font-semibold text-emerald-400 tabular-nums">
+                            {formatMoney(valAchat)}
+                          </td>
+                          <td className="p-3 text-center">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                stock <= 0
+                                  ? 'bg-rose-950 text-rose-300 border border-rose-800'
+                                  : stock <= p.alertQuantity
+                                  ? 'bg-amber-950 text-amber-300 border border-amber-800'
+                                  : 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                              }`}
+                            >
+                              {stock <= 0 ? 'Rupture' : stock <= p.alertQuantity ? 'Alerte' : 'Ok'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
 
-            {filteredProducts.length > 15 && (
-              <div className="p-2.5 bg-slate-950 text-center text-slate-500 text-[11px] border-t border-slate-800">
-                Affichage des 15 premières lignes (sur un total de {filteredProducts.length} articles à exporter dans le fichier CSV).
-              </div>
-            )}
+            <Pagination
+              currentPage={productPreviewPagination.currentPage}
+              totalPages={productPreviewPagination.totalPages}
+              totalItems={productPreviewPagination.totalItems}
+              pageSize={productPreviewPagination.pageSize}
+              pageSizeOptions={productPreviewPagination.pageSizeOptions}
+              startIndex={productPreviewPagination.startIndex}
+              endIndex={productPreviewPagination.endIndex}
+              pageNumbers={productPreviewPagination.pageNumbers}
+              onPageChange={productPreviewPagination.goToPage}
+              onPageSizeChange={productPreviewPagination.changePageSize}
+              itemLabel="article"
+              itemLabelPlural="articles"
+              accentColor="emerald"
+            />
           </div>
         </div>
       )}
@@ -1112,25 +1169,28 @@ export const InventoryDataExportView: React.FC<InventoryDataExportViewProps> = (
           </div>
 
           {/* SALES PREVIEW TABLE */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl">
+          <div
+            ref={salesPreviewPagination.tableTopRef}
+            className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-xl"
+          >
             <div className="p-3 bg-slate-950/70 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="text-xs font-bold text-slate-300 flex items-center space-x-2">
                 <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
-                <span>
+                <span className="tabular-nums">
                   Aperçu des ventes ({filteredSales.length} facture(s) sélectionnée(s))
                 </span>
               </div>
               <div className="flex items-center space-x-2">
                 <button
                   onClick={handleExportSalesCSV}
-                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors border border-slate-700"
+                  className="px-2.5 py-1.5 min-h-[38px] sm:min-h-[30px] bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors border border-slate-700"
                 >
                   <FileText className="w-3.5 h-3.5 text-blue-400" />
                   <span>CSV</span>
                 </button>
                 <button
                   onClick={handleExportSalesExcel}
-                  className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors shadow-sm"
+                  className="px-3 py-1.5 min-h-[38px] sm:min-h-[30px] bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors shadow-sm"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>Excel (.xlsx)</span>
@@ -1138,9 +1198,9 @@ export const InventoryDataExportView: React.FC<InventoryDataExportViewProps> = (
               </div>
             </div>
 
-            <div className="overflow-x-auto max-h-96">
-              <table className="w-full text-left text-xs text-slate-300">
-                <thead className="bg-slate-950 text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800 text-[10px] sticky top-0">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-300 min-w-[780px]">
+                <thead className="bg-slate-950 text-slate-400 font-bold uppercase tracking-wider border-b border-slate-800 text-[10px]">
                   <tr>
                     <th className="p-3">Facture & Date</th>
                     <th className="p-3">Magasin</th>
@@ -1154,61 +1214,79 @@ export const InventoryDataExportView: React.FC<InventoryDataExportViewProps> = (
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60">
-                  {filteredSales.slice(0, 15).map((s) => {
-                    const loc = state.locations.find((l) => l.id === s.locationId)?.name || 'Magasin';
-                    const customer = state.contacts.find((c) => c.id === s.customerId)?.name || 'Client de passage';
-                    const totalQty = s.items.reduce((sum, i) => sum + i.quantity, 0);
+                  {salesPreviewPagination.totalItems === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="p-8 text-center text-slate-500">
+                        Aucune facture trouvée pour ces critères.
+                      </td>
+                    </tr>
+                  ) : (
+                    salesPreviewPagination.paginatedItems.map((s) => {
+                      const loc = state.locations.find((l) => l.id === s.locationId)?.name || 'Magasin';
+                      const customer = state.contacts.find((c) => c.id === s.customerId)?.name || 'Client de passage';
+                      const totalQty = s.items.reduce((sum, i) => sum + i.quantity, 0);
 
-                    return (
-                      <tr key={s.id} className="hover:bg-slate-800/40">
-                        <td className="p-3">
-                          <div className="font-mono font-bold text-blue-400">{s.invoiceNo}</div>
-                          <div className="text-[10px] text-slate-500">{s.saleDate}</div>
-                        </td>
-                        <td className="p-3 text-slate-300">{loc}</td>
-                        <td className="p-3 text-slate-200 font-medium">{customer}</td>
-                        <td className="p-3 text-center font-mono text-slate-400">
-                          {s.items.length} ({totalQty} pcs)
-                        </td>
-                        <td className="p-3 text-right font-mono font-bold text-white">
-                          {formatMoney(s.totalAmount)}
-                        </td>
-                        <td className="p-3 text-right font-mono text-emerald-400">
-                          {formatMoney(s.paidAmount)}
-                        </td>
-                        <td className="p-3 text-right font-mono text-rose-400 font-bold">
-                          {s.dueAmount > 0 ? formatMoney(s.dueAmount) : '-'}
-                        </td>
-                        <td className="p-3 text-center">
-                          <span className="capitalize text-[10px] bg-slate-800 px-2 py-0.5 rounded text-slate-300 border border-slate-700">
-                            {s.paymentMethod}
-                          </span>
-                        </td>
-                        <td className="p-3 text-center">
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              s.paymentStatus === 'paid'
-                                ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
-                                : s.paymentStatus === 'partial'
-                                ? 'bg-amber-950 text-amber-300 border border-amber-800'
-                                : 'bg-rose-950 text-rose-300 border border-rose-800'
-                            }`}
-                          >
-                            {s.paymentStatus === 'paid' ? 'Payé' : s.paymentStatus === 'partial' ? 'Partiel' : 'Impayé'}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                      return (
+                        <tr key={s.id} className="hover:bg-slate-800/40">
+                          <td className="p-3 tabular-nums">
+                            <div className="font-mono font-bold text-blue-400">{s.invoiceNo}</div>
+                            <div className="text-[10px] text-slate-500">{s.saleDate}</div>
+                          </td>
+                          <td className="p-3 text-slate-300">{loc}</td>
+                          <td className="p-3 text-slate-200 font-medium">{customer}</td>
+                          <td className="p-3 text-center font-mono text-slate-400 tabular-nums">
+                            {s.items.length} ({totalQty} pcs)
+                          </td>
+                          <td className="p-3 text-right font-mono font-bold text-white tabular-nums">
+                            {formatMoney(s.totalAmount)}
+                          </td>
+                          <td className="p-3 text-right font-mono text-emerald-400 tabular-nums">
+                            {formatMoney(s.paidAmount)}
+                          </td>
+                          <td className="p-3 text-right font-mono text-rose-400 font-bold tabular-nums">
+                            {s.dueAmount > 0 ? formatMoney(s.dueAmount) : '-'}
+                          </td>
+                          <td className="p-3 text-center">
+                            <span className="capitalize text-[10px] bg-slate-800 px-2 py-0.5 rounded text-slate-300 border border-slate-700">
+                              {s.paymentMethod}
+                            </span>
+                          </td>
+                          <td className="p-3 text-center">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                s.paymentStatus === 'paid'
+                                  ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                                  : s.paymentStatus === 'partial'
+                                  ? 'bg-amber-950 text-amber-300 border border-amber-800'
+                                  : 'bg-rose-950 text-rose-300 border border-rose-800'
+                              }`}
+                            >
+                              {s.paymentStatus === 'paid' ? 'Payé' : s.paymentStatus === 'partial' ? 'Partiel' : 'Impayé'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
 
-            {filteredSales.length > 15 && (
-              <div className="p-2.5 bg-slate-950 text-center text-slate-500 text-[11px] border-t border-slate-800">
-                Affichage des 15 premières factures (sur un total de {filteredSales.length} ventes à exporter dans le fichier CSV).
-              </div>
-            )}
+            <Pagination
+              currentPage={salesPreviewPagination.currentPage}
+              totalPages={salesPreviewPagination.totalPages}
+              totalItems={salesPreviewPagination.totalItems}
+              pageSize={salesPreviewPagination.pageSize}
+              pageSizeOptions={salesPreviewPagination.pageSizeOptions}
+              startIndex={salesPreviewPagination.startIndex}
+              endIndex={salesPreviewPagination.endIndex}
+              pageNumbers={salesPreviewPagination.pageNumbers}
+              onPageChange={salesPreviewPagination.goToPage}
+              onPageSizeChange={salesPreviewPagination.changePageSize}
+              itemLabel="facture"
+              itemLabelPlural="factures"
+              accentColor="blue"
+            />
           </div>
         </div>
       )}

@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useERP } from '../../context/ERPContext';
 import { Receipt, Plus, Search, Calendar, FolderPlus, X } from 'lucide-react';
+import { usePagination } from '../../hooks/usePagination';
+import { Pagination } from '../common/Pagination';
 
 export const ExpenseManager: React.FC = () => {
   const {
@@ -66,10 +68,16 @@ export const ExpenseManager: React.FC = () => {
     return true;
   });
 
+  const expensePagination = usePagination({
+    items: filteredExpenses,
+    initialPageSize: 20,
+    resetDeps: [searchQuery, currentBusiness.id],
+  });
+
   const totalExpenseSum = filteredExpenses.reduce((acc, e) => acc + e.amount, 0);
 
   return (
-    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white">
+    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white overflow-x-clip">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-900 p-4 rounded-2xl border border-slate-800">
         <div className="flex items-center space-x-3 min-w-0">
@@ -118,7 +126,10 @@ export const ExpenseManager: React.FC = () => {
       </div>
 
       {/* Expenses Table */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+      <div
+        ref={expensePagination.tableTopRef}
+        className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+      >
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs min-w-[640px]">
           <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
@@ -132,26 +143,50 @@ export const ExpenseManager: React.FC = () => {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800">
-            {filteredExpenses.map((exp) => {
-              const cat = state.expenseCategories.find((c) => c.id === exp.categoryId);
-              const loc = state.locations.find((l) => l.id === exp.locationId);
+            {expensePagination.totalItems === 0 ? (
+              <tr>
+                <td colSpan={6} className="p-8 text-center text-slate-500">
+                  Aucune dépense enregistrée.
+                </td>
+              </tr>
+            ) : (
+              expensePagination.paginatedItems.map((exp) => {
+                const cat = state.expenseCategories.find((c) => c.id === exp.categoryId);
+                const loc = state.locations.find((l) => l.id === exp.locationId);
 
-              return (
-                <tr key={exp.id} className="hover:bg-slate-800/50 transition-colors">
-                  <td className="p-3 font-bold text-slate-100 font-mono">{exp.referenceNo}</td>
-                  <td className="p-3 font-semibold text-rose-300">{cat ? cat.name : 'Général'}</td>
-                  <td className="p-3 text-slate-300">{loc ? loc.name : 'Tous'}</td>
-                  <td className="p-3 text-slate-300 font-medium">{exp.expenseDate}</td>
-                  <td className="p-3 text-slate-300 italic">{exp.note || '-'}</td>
-                  <td className="p-3 text-right font-black text-rose-400 text-sm">
-                    {exp.amount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
-                  </td>
-                </tr>
-              );
-            })}
+                return (
+                  <tr key={exp.id} className="hover:bg-slate-800/50 transition-colors">
+                    <td className="p-3 font-bold text-slate-100 font-mono">{exp.referenceNo}</td>
+                    <td className="p-3 font-semibold text-rose-300">{cat ? cat.name : 'Général'}</td>
+                    <td className="p-3 text-slate-300">{loc ? loc.name : 'Tous'}</td>
+                    <td className="p-3 text-slate-300 font-medium">{exp.expenseDate}</td>
+                    <td className="p-3 text-slate-300 italic">{exp.note || '-'}</td>
+                    <td className="p-3 text-right font-black text-rose-400 text-sm tabular-nums">
+                      {exp.amount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
+                    </td>
+                  </tr>
+                );
+              })
+            )}
           </tbody>
           </table>
         </div>
+
+        <Pagination
+          currentPage={expensePagination.currentPage}
+          totalPages={expensePagination.totalPages}
+          totalItems={expensePagination.totalItems}
+          pageSize={expensePagination.pageSize}
+          pageSizeOptions={expensePagination.pageSizeOptions}
+          startIndex={expensePagination.startIndex}
+          endIndex={expensePagination.endIndex}
+          pageNumbers={expensePagination.pageNumbers}
+          onPageChange={expensePagination.goToPage}
+          onPageSizeChange={expensePagination.changePageSize}
+          itemLabel="dépense"
+          itemLabelPlural="dépenses"
+          accentColor="rose"
+        />
       </div>
 
       {/* ADD EXPENSE MODAL */}

@@ -180,7 +180,7 @@ const MainAppContent: React.FC = () => {
           onClose={() => setIsMobileMenuOpen(false)}
         />
 
-        <main className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden bg-white">
+        <main className="flex-1 min-w-0 overflow-y-auto overflow-x-clip bg-white">
           {activeTab === 'dashboard' && canAccessTab('dashboard') && (
             <DashboardOverview setActiveTab={setActiveTab} onNavigateTab={setActiveTab} />
           )}

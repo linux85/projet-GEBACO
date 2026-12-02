@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { useERP } from '../../context/ERPContext';
 import { Contact, ContactType } from '../../types';
 import { Contact as ContactIcon, Plus, Search, Phone, Mail, Building, AlertCircle, X, DollarSign, Edit2, Trash2, AlertTriangle } from 'lucide-react';
+import { usePagination } from '../../hooks/usePagination';
+import { Pagination } from '../common/Pagination';
 
 export const ContactManager: React.FC = () => {
   const { state, currentBusiness, addContact, updateContact, deleteContact } = useERP();
@@ -102,8 +104,14 @@ export const ContactManager: React.FC = () => {
     return true;
   });
 
+  const contactPagination = usePagination({
+    items: filteredContacts,
+    initialPageSize: 20,
+    resetDeps: [activeType, searchQuery, currentBusiness.id],
+  });
+
   return (
-    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white">
+    <div className="p-3 sm:p-6 space-y-4 sm:space-y-6 text-white overflow-x-clip">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-900 p-4 rounded-2xl border border-slate-800">
         <div className="flex items-center space-x-3 min-w-0">
@@ -169,7 +177,10 @@ export const ContactManager: React.FC = () => {
       </div>
 
       {/* Contacts Table */}
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+      <div
+        ref={contactPagination.tableTopRef}
+        className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
+      >
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs min-w-[720px]">
           <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
@@ -183,7 +194,14 @@ export const ContactManager: React.FC = () => {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800">
-            {filteredContacts.map((c) => (
+            {contactPagination.totalItems === 0 ? (
+              <tr>
+                <td colSpan={6} className="p-8 text-center text-slate-500">
+                  Aucun contact trouvé.
+                </td>
+              </tr>
+            ) : (
+              contactPagination.paginatedItems.map((c) => (
               <tr key={c.id} className="hover:bg-slate-800/50 transition-colors">
                 <td className="p-3">
                   <div className="font-bold text-slate-100 flex items-center space-x-1.5">
@@ -283,10 +301,27 @@ export const ContactManager: React.FC = () => {
                   </button>
                 </td>
               </tr>
-            ))}
+            ))
+            )}
           </tbody>
           </table>
         </div>
+
+        <Pagination
+          currentPage={contactPagination.currentPage}
+          totalPages={contactPagination.totalPages}
+          totalItems={contactPagination.totalItems}
+          pageSize={contactPagination.pageSize}
+          pageSizeOptions={contactPagination.pageSizeOptions}
+          startIndex={contactPagination.startIndex}
+          endIndex={contactPagination.endIndex}
+          pageNumbers={contactPagination.pageNumbers}
+          onPageChange={contactPagination.goToPage}
+          onPageSizeChange={contactPagination.changePageSize}
+          itemLabel="contact"
+          itemLabelPlural="contacts"
+          accentColor="indigo"
+        />
       </div>
 
       {/* ADD / EDIT CONTACT MODAL */}

@@ -12,7 +12,7 @@ import {
   Search,
 } from 'lucide-react';
 import { useERP } from '../../context/ERPContext';
-import { PurchaseStatus } from '../../types';
+import { PaymentStatus, PurchaseStatus } from '../../types';
 import {
   buildPurchaseCSVExportRows,
   exportPurchasesToCSV,
@@ -24,6 +24,8 @@ interface PurchaseCsvExportModalProps {
   initialLocationId?: string;
   initialSearchQuery?: string;
   initialStatusFilter?: 'all' | PurchaseStatus;
+  initialPaymentStatusFilter?: 'all' | PaymentStatus;
+  selectedPurchaseIds?: string[];
 }
 
 export const PurchaseCsvExportModal: React.FC<PurchaseCsvExportModalProps> = ({
@@ -32,6 +34,8 @@ export const PurchaseCsvExportModal: React.FC<PurchaseCsvExportModalProps> = ({
   initialLocationId,
   initialSearchQuery = '',
   initialStatusFilter = 'all',
+  initialPaymentStatusFilter = 'all',
+  selectedPurchaseIds,
 }) => {
   const { state, currentBusiness } = useERP();
 
@@ -41,6 +45,9 @@ export const PurchaseCsvExportModal: React.FC<PurchaseCsvExportModalProps> = ({
   );
   const [selectedSupplierId, setSelectedSupplierId] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | PurchaseStatus>(initialStatusFilter);
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState<'all' | PaymentStatus>(
+    initialPaymentStatusFilter
+  );
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>(initialSearchQuery);
@@ -52,9 +59,16 @@ export const PurchaseCsvExportModal: React.FC<PurchaseCsvExportModalProps> = ({
       if (initialLocationId) setSelectedLocationId(initialLocationId);
       setSearchQuery(initialSearchQuery || '');
       setStatusFilter(initialStatusFilter || 'all');
+      setPaymentStatusFilter(initialPaymentStatusFilter || 'all');
       setExportSuccessMessage(null);
     }
-  }, [isOpen, initialLocationId, initialSearchQuery, initialStatusFilter]);
+  }, [
+    isOpen,
+    initialLocationId,
+    initialSearchQuery,
+    initialStatusFilter,
+    initialPaymentStatusFilter,
+  ]);
 
   const businessPurchases = useMemo(
     () => state.purchases.filter((p) => p.businessId === currentBusiness.id),
@@ -89,9 +103,11 @@ export const PurchaseCsvExportModal: React.FC<PurchaseCsvExportModalProps> = ({
       businessLocations,
       {
         delimiter: csvDelimiter,
+        purchaseIds: selectedPurchaseIds,
         locationId: selectedLocationId,
         supplierId: selectedSupplierId,
         statusFilter,
+        paymentStatusFilter,
         startDate,
         endDate,
         searchQuery,
@@ -104,9 +120,11 @@ export const PurchaseCsvExportModal: React.FC<PurchaseCsvExportModalProps> = ({
     businessProducts,
     businessLocations,
     csvDelimiter,
+    selectedPurchaseIds,
     selectedLocationId,
     selectedSupplierId,
     statusFilter,
+    paymentStatusFilter,
     startDate,
     endDate,
     searchQuery,
@@ -134,9 +152,11 @@ export const PurchaseCsvExportModal: React.FC<PurchaseCsvExportModalProps> = ({
       businessLocations,
       {
         delimiter: csvDelimiter,
+        purchaseIds: selectedPurchaseIds,
         locationId: selectedLocationId,
         supplierId: selectedSupplierId,
         statusFilter,
+        paymentStatusFilter,
         startDate,
         endDate,
         searchQuery,
