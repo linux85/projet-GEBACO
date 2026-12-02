@@ -616,7 +616,7 @@ export const PurchaseManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleSelectAllFiltered}
-                  className="px-2.5 py-1 min-h-[36px] sm:min-h-[28px] bg-blue-600/30 hover:bg-blue-600/50 text-blue-200 rounded-lg border border-blue-400/40 font-semibold transition-colors cursor-pointer"
+                  className="px-2.5 py-1 min-h-[44px] sm:min-h-[28px] bg-blue-600/30 hover:bg-blue-600/50 text-blue-200 rounded-lg border border-blue-400/40 font-semibold transition-colors cursor-pointer"
                 >
                   Sélectionner tous les {filteredPurchases.length} bons filtrés
                 </button>
@@ -627,7 +627,7 @@ export const PurchaseManager: React.FC = () => {
             <button
               type="button"
               onClick={handleDirectExportSelectedCSV}
-              className="flex items-center space-x-1.5 px-3 min-h-[40px] sm:min-h-[32px] bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-lg transition-colors cursor-pointer"
+              className="flex items-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[32px] bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-lg transition-colors cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               <span className="tabular-nums">Exporter sélection CSV ({selectedPurchaseIds.length})</span>
@@ -639,7 +639,7 @@ export const PurchaseManager: React.FC = () => {
                 setExportSelectedOnly(true);
                 setShowCsvExportModal(true);
               }}
-              className="flex items-center space-x-1.5 px-3 min-h-[40px] sm:min-h-[32px] bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-lg border border-slate-700 transition-colors cursor-pointer"
+              className="flex items-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[32px] bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-lg border border-slate-700 transition-colors cursor-pointer"
             >
               <Sliders className="w-3.5 h-3.5 text-blue-400" />
               <span>Options CSV sélection</span>
@@ -648,7 +648,7 @@ export const PurchaseManager: React.FC = () => {
             <button
               type="button"
               onClick={handleClearSelection}
-              className="px-3 min-h-[40px] sm:min-h-[32px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 font-semibold rounded-lg border border-slate-700 transition-colors cursor-pointer"
+              className="px-3 min-h-[44px] sm:min-h-[32px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 font-semibold rounded-lg border border-slate-700 transition-colors cursor-pointer"
             >
               Tout désélectionner
             </button>
@@ -669,7 +669,7 @@ export const PurchaseManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleToggleSelectPage}
-                  className="inline-flex items-center justify-center min-w-[32px] min-h-[32px] text-slate-300 hover:text-white cursor-pointer"
+                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] text-slate-300 hover:text-white cursor-pointer"
                   aria-label={
                     isAllPageSelected
                       ? 'Désélectionner les achats de cette page'
@@ -721,11 +721,11 @@ export const PurchaseManager: React.FC = () => {
                       isSelected ? 'bg-blue-950/30 hover:bg-blue-950/45' : 'hover:bg-slate-800/50'
                     }`}
                   >
-                    <td className="p-3 text-center">
+                    <td className="p-2 sm:p-3 text-center">
                       <button
                         type="button"
                         onClick={() => handleToggleSelectRow(p.id)}
-                        className="inline-flex items-center justify-center min-w-[32px] min-h-[32px] text-slate-300 hover:text-white cursor-pointer"
+                        className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] text-slate-300 hover:text-white cursor-pointer"
                         aria-label={`Sélectionner le bon ${p.referenceNo}`}
                       >
                         {isSelected ? (
@@ -806,11 +806,11 @@ export const PurchaseManager: React.FC = () => {
                       </span>
                     </td>
 
-                    <td className="p-3 text-right space-x-1 whitespace-nowrap">
+                    <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => handleOpenEdit(p)}
-                        className="px-2.5 py-1.5 min-h-[36px] sm:min-h-[30px] bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700 text-xs font-semibold inline-flex items-center space-x-1 cursor-pointer"
+                        className="px-2.5 py-1.5 min-h-[44px] sm:min-h-[30px] bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700 text-xs font-semibold inline-flex items-center space-x-1 cursor-pointer"
                         aria-label={`Modifier le bon ${p.referenceNo}`}
                         title="Modifier le Bon d'Achat"
                       >
@@ -820,7 +820,7 @@ export const PurchaseManager: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setDeletingPurchase(p)}
-                        className="px-2.5 py-1.5 min-h-[36px] sm:min-h-[30px] bg-slate-800 hover:bg-rose-950/80 text-rose-400 hover:text-rose-300 rounded-lg border border-slate-700 hover:border-rose-800 text-xs font-semibold inline-flex items-center space-x-1 transition-colors cursor-pointer"
+                        className="px-2.5 py-1.5 min-h-[44px] sm:min-h-[30px] bg-slate-800 hover:bg-rose-950/80 text-rose-400 hover:text-rose-300 rounded-lg border border-slate-700 hover:border-rose-800 text-xs font-semibold inline-flex items-center space-x-1 transition-colors cursor-pointer"
                         aria-label={`Supprimer le bon ${p.referenceNo}`}
                         title="Supprimer le Bon d'Achat"
                       >

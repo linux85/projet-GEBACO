@@ -224,9 +224,16 @@ export const PurchaseCsvExportModal: React.FC<PurchaseCsvExportModalProps> = ({
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5">
           {/* Filters Grid */}
           <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-4">
-            <div className="flex items-center space-x-2 text-xs font-bold text-slate-300 uppercase tracking-wider">
-              <Filter className="w-4 h-4 text-blue-400" />
-              <span>Filtres & Paramètres CSV</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-2 text-xs font-bold text-slate-300 uppercase tracking-wider">
+                <Filter className="w-4 h-4 text-blue-400" />
+                <span>Filtres & Paramètres CSV</span>
+              </div>
+              {selectedPurchaseIds && selectedPurchaseIds.length > 0 && (
+                <span className="px-2.5 py-1 bg-indigo-950 text-indigo-200 border border-indigo-500/40 rounded-lg text-[11px] font-bold tabular-nums">
+                  Export ciblé : {selectedPurchaseIds.length} bon{selectedPurchaseIds.length > 1 ? "s d'achat sélectionnés" : " d'achat sélectionné"}
+                </span>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
@@ -326,7 +333,22 @@ export const PurchaseCsvExportModal: React.FC<PurchaseCsvExportModalProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+              <div>
+                <label className="block text-slate-400 font-semibold mb-1">
+                  Statut de paiement
+                </label>
+                <select
+                  value={paymentStatusFilter}
+                  onChange={(e) => setPaymentStatusFilter(e.target.value as 'all' | PaymentStatus)}
+                  className="w-full min-h-[44px] sm:min-h-[38px] bg-slate-900 border border-slate-700 text-white rounded-xl px-2.5 py-2 font-semibold focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <option value="all">Tous les paiements</option>
+                  <option value="paid">Payé</option>
+                  <option value="partial">Partiel</option>
+                  <option value="due">En attente / Dû</option>
+                </select>
+              </div>
               <div>
                 <label className="block text-slate-400 font-semibold mb-1">
                   Filtrer par référence, produit ou fournisseur
@@ -361,24 +383,24 @@ export const PurchaseCsvExportModal: React.FC<PurchaseCsvExportModalProps> = ({
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3.5">
               <div className="text-[11px] text-slate-400 font-semibold">Bons d'achat</div>
-              <div className="text-xl font-black text-white mt-0.5">{filteredPurchases.length}</div>
+              <div className="text-xl font-black text-white mt-0.5 tabular-nums">{filteredPurchases.length}</div>
             </div>
             <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3.5">
               <div className="text-[11px] text-slate-400 font-semibold">Lignes / Unités</div>
-              <div className="text-xl font-black text-blue-400 mt-0.5">
+              <div className="text-xl font-black text-blue-400 mt-0.5 tabular-nums">
                 {previewRows.length}{' '}
                 <span className="text-xs font-semibold text-slate-400">({totalUnits} u)</span>
               </div>
             </div>
             <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3.5">
               <div className="text-[11px] text-slate-400 font-semibold">Total Achats</div>
-              <div className="text-lg font-black text-emerald-400 mt-0.5 truncate">
+              <div className="text-lg font-black text-emerald-400 mt-0.5 truncate tabular-nums">
                 {totalPurchaseAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
               </div>
             </div>
             <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3.5">
               <div className="text-[11px] text-slate-400 font-semibold">Reste dû</div>
-              <div className="text-lg font-black text-rose-400 mt-0.5 truncate">
+              <div className="text-lg font-black text-rose-400 mt-0.5 truncate tabular-nums">
                 {totalDueAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
               </div>
             </div>

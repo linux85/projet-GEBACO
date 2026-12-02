@@ -89,6 +89,9 @@ export const ProductManager: React.FC = () => {
     state.currentLocationId !== 'all' ? state.currentLocationId : 'all'
   );
   const [stockFilterMode, setStockFilterMode] = useState<'all' | 'in_stock' | 'out_of_stock' | 'low_stock'>('all');
+  const [catalogSortBy, setCatalogSortBy] = useState<
+    'default' | 'name_asc' | 'name_desc' | 'price_desc' | 'price_asc' | 'stock_desc' | 'stock_asc'
+  >('default');
 
   const [showAddProductModal, setShowAddProductModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
@@ -417,37 +420,75 @@ export const ProductManager: React.FC = () => {
     return Number(p.locationStock?.[locId]) || 0;
   };
 
-  // Filtered Products List
-  const filteredProducts = state.products.filter((p) => {
-    if (p.businessId !== currentBusiness.id) return false;
-    if (selectedCategory !== 'all' && p.categoryId !== selectedCategory) return false;
-    if (selectedSubCategory !== 'all' && p.subCategoryId !== selectedSubCategory) return false;
-    
-    // Store Stock Visibility Filter
-    if (selectedLocationFilter !== 'all') {
-      const stockInStore = getProductStockForCatalog(p, selectedLocationFilter);
-      if (stockFilterMode === 'in_stock' && stockInStore <= 0) return false;
-      if (stockFilterMode === 'out_of_stock' && stockInStore > 0) return false;
-      if (stockFilterMode === 'low_stock' && stockInStore > (p.alertQuantity ?? 0)) return false;
-    } else {
-      const totalStock = getProductStockForCatalog(p, 'all');
-      if (stockFilterMode === 'in_stock' && totalStock <= 0) return false;
-      if (stockFilterMode === 'out_of_stock' && totalStock > 0) return false;
-      if (stockFilterMode === 'low_stock' && totalStock > (p.alertQuantity ?? 0)) return false;
-    }
+  // Filtered & Sorted Products List
+  const filteredProducts = useMemo(() => {
+    const filtered = state.products.filter((p) => {
+      if (p.businessId !== currentBusiness.id) return false;
+      if (selectedCategory !== 'all' && p.categoryId !== selectedCategory) return false;
+      if (selectedSubCategory !== 'all' && p.subCategoryId !== selectedSubCategory) return false;
 
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      return (
-        p.name.toLowerCase().includes(q) ||
-        p.sku.toLowerCase().includes(q) ||
-        (p.barcode && p.barcode.toLowerCase().includes(q))
-      );
-    }
-    return true;
-  });
+      // Store Stock Visibility Filter
+      if (selectedLocationFilter !== 'all') {
+        const stockInStore = getProductStockForCatalog(p, selectedLocationFilter);
+        if (stockFilterMode === 'in_stock' && stockInStore <= 0) return false;
+        if (stockFilterMode === 'out_of_stock' && stockInStore > 0) return false;
+        if (stockFilterMode === 'low_stock' && stockInStore > (p.alertQuantity ?? 0)) return false;
+      } else {
+        const totalStock = getProductStockForCatalog(p, 'all');
+        if (stockFilterMode === 'in_stock' && totalStock <= 0) return false;
+        if (stockFilterMode === 'out_of_stock' && totalStock > 0) return false;
+        if (stockFilterMode === 'low_stock' && totalStock > (p.alertQuantity ?? 0)) return false;
+      }
 
-  // Catalog Pagination (20 items per page default, auto-reset on filter/tab/business change)
+      if (searchQuery) {
+        const q = searchQuery.toLowerCase();
+        return (
+          p.name.toLowerCase().includes(q) ||
+          p.sku.toLowerCase().includes(q) ||
+          (p.barcode && p.barcode.toLowerCase().includes(q))
+        );
+      }
+      return true;
+    });
+
+    if (catalogSortBy === 'default') return filtered;
+
+    return [...filtered].sort((a, b) => {
+      switch (catalogSortBy) {
+        case 'name_asc':
+          return a.name.localeCompare(b.name, 'fr');
+        case 'name_desc':
+          return b.name.localeCompare(a.name, 'fr');
+        case 'price_desc':
+          return (b.sellingPrice || 0) - (a.sellingPrice || 0);
+        case 'price_asc':
+          return (a.sellingPrice || 0) - (b.sellingPrice || 0);
+        case 'stock_desc':
+          return (
+            getProductStockForCatalog(b, selectedLocationFilter) -
+            getProductStockForCatalog(a, selectedLocationFilter)
+          );
+        case 'stock_asc':
+          return (
+            getProductStockForCatalog(a, selectedLocationFilter) -
+            getProductStockForCatalog(b, selectedLocationFilter)
+          );
+        default:
+          return 0;
+      }
+    });
+  }, [
+    state.products,
+    currentBusiness.id,
+    selectedCategory,
+    selectedSubCategory,
+    selectedLocationFilter,
+    stockFilterMode,
+    searchQuery,
+    catalogSortBy,
+  ]);
+
+  // Catalog Pagination (20 items per page default, auto-reset on filter/sort/tab/business change)
   const catalogPagination = usePagination({
     items: filteredProducts,
     initialPageSize: 20,
@@ -457,12 +498,27 @@ export const ProductManager: React.FC = () => {
       selectedSubCategory,
       selectedLocationFilter,
       stockFilterMode,
+      catalogSortBy,
       activeSubTab,
       currentBusiness.id,
     ],
   });
   const totalProducts = catalogPagination.totalItems;
   const paginatedProducts = catalogPagination.paginatedItems;
+
+  useEffect(() => {
+    setSelectedProductIds([]);
+  }, [currentBusiness.id]);
+
+  useEffect(() => {
+    const validIds = new Set(
+      state.products.filter((p) => p.businessId === currentBusiness.id).map((p) => p.id)
+    );
+    setSelectedProductIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [state.products, currentBusiness.id]);
 
   // Bulk Selection Logic
   const isAllCurrentPageSelected =
@@ -823,7 +879,7 @@ export const ProductManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowPurchaseCsvImportModal(true)}
-                  className="flex items-center justify-center space-x-2 px-3.5 min-h-[42px] sm:min-h-[38px] bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-emerald-950/40 whitespace-nowrap"
+                  className="flex items-center justify-center space-x-2 px-3.5 min-h-[44px] sm:min-h-[38px] bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-emerald-950/40 whitespace-nowrap"
                   title="Importer des achats et approvisionnements depuis un fichier CSV"
                 >
                   <Upload className="w-4 h-4 shrink-0" />
@@ -835,7 +891,7 @@ export const ProductManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleDirectExportPurchasesCSV}
-                  className="flex items-center space-x-1.5 px-3 min-h-[38px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white font-bold rounded-lg text-xs transition-all cursor-pointer whitespace-nowrap"
+                  className="flex items-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white font-bold rounded-lg text-xs transition-all cursor-pointer whitespace-nowrap"
                   title="Exporter immédiatement les achats filtrés en CSV (UTF-8 Point-virgule)"
                 >
                   <Download className="w-4 h-4 text-blue-400 shrink-0" />
@@ -843,8 +899,12 @@ export const ProductManager: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowPurchaseCsvExportModal(true)}
-                  className="px-2.5 min-h-[38px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg text-xs transition-all border-l border-blue-500/30 cursor-pointer"
+                  onClick={() => {
+                    setExportSelectedPurchasesOnly(false);
+                    setShowPurchaseCsvExportModal(true);
+                  }}
+                  aria-label="Paramètres avancés d'exportation CSV des achats"
+                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[34px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg text-xs transition-all border-l border-blue-500/30 cursor-pointer"
                   title="Paramètres avancés et aperçu d'exportation CSV des achats"
                 >
                   <Sliders className="w-3.5 h-3.5" />
@@ -854,7 +914,7 @@ export const ProductManager: React.FC = () => {
               <button
                 type="button"
                 onClick={handleDownloadPurchaseTemplateCSV}
-                className="flex items-center justify-center space-x-1.5 px-3 min-h-[42px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-slate-700 shadow-sm whitespace-nowrap"
+                className="flex items-center justify-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-slate-700 shadow-sm whitespace-nowrap"
                 title="Télécharger un fichier modèle CSV prêt à remplir pour l'import d'achats"
               >
                 <FileText className="w-4 h-4 text-indigo-400 shrink-0" />
@@ -864,8 +924,9 @@ export const ProductManager: React.FC = () => {
           ) : (
             <>
               <button
+                type="button"
                 onClick={() => setShowImportModal(true)}
-                className="flex items-center justify-center space-x-2 px-3.5 min-h-[42px] sm:min-h-[38px] bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-emerald-500/30 shadow-sm whitespace-nowrap"
+                className="flex items-center justify-center space-x-2 px-3.5 min-h-[44px] sm:min-h-[38px] bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-emerald-500/30 shadow-sm whitespace-nowrap"
                 title="Importer des produits et initialiser les stocks via fichier CSV ou Excel"
               >
                 <Upload className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -877,7 +938,7 @@ export const ProductManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleDirectExportCatalogCSV}
-                  className="flex items-center space-x-1.5 px-3 min-h-[38px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white font-bold rounded-lg text-xs transition-all cursor-pointer whitespace-nowrap"
+                  className="flex items-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white font-bold rounded-lg text-xs transition-all cursor-pointer whitespace-nowrap"
                   title="Télécharger immédiatement le catalogue filtré en fichier CSV (Point-virgule UTF-8)"
                 >
                   <FileText className="w-4 h-4 text-blue-400 shrink-0" />
@@ -886,7 +947,8 @@ export const ProductManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => handleOpenExportModal('csv')}
-                  className="px-2.5 min-h-[38px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg text-xs transition-all border-l border-blue-500/30 cursor-pointer"
+                  aria-label="Paramètres avancés d'exportation CSV du catalogue"
+                  className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[34px] sm:min-h-[34px] hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg text-xs transition-all border-l border-blue-500/30 cursor-pointer"
                   title="Paramètres avancés d'exportation CSV (séparateurs, magasins, filtres)"
                 >
                   <Sliders className="w-3.5 h-3.5" />
@@ -895,8 +957,9 @@ export const ProductManager: React.FC = () => {
 
               {/* EXCEL EXPORT BUTTON */}
               <button
+                type="button"
                 onClick={() => handleOpenExportModal('xlsx')}
-                className="flex items-center justify-center space-x-1.5 px-3 min-h-[42px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-slate-700 shadow-sm whitespace-nowrap"
+                className="flex items-center justify-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[38px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-slate-700 shadow-sm whitespace-nowrap"
                 title="Exporter rapport complet avec KPIs et totaux en format Excel (.xlsx)"
               >
                 <FileSpreadsheet className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -904,8 +967,9 @@ export const ProductManager: React.FC = () => {
               </button>
 
               <button
+                type="button"
                 onClick={handleOpenAddModal}
-                className="flex-1 sm:flex-none flex items-center justify-center space-x-2 px-4 min-h-[42px] sm:min-h-[38px] bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-blue-900/30 whitespace-nowrap"
+                className="flex-1 sm:flex-none flex items-center justify-center space-x-2 px-4 min-h-[44px] sm:min-h-[38px] bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-blue-900/30 whitespace-nowrap"
               >
                 <Plus className="w-4 h-4 shrink-0" />
                 <span>Créer un Nouveau Produit</span>
@@ -918,20 +982,22 @@ export const ProductManager: React.FC = () => {
       {/* Sub-Tab Navigation */}
       <div className="flex items-center space-x-1.5 border-b border-slate-800 overflow-x-auto pb-2">
         <button
+          type="button"
           onClick={() => setActiveSubTab('catalog')}
-          className={`flex items-center space-x-2 px-4 min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+          className={`flex items-center space-x-2 px-4 min-h-[44px] sm:min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
             activeSubTab === 'catalog'
               ? 'bg-blue-600 text-white shadow-sm'
               : 'text-slate-400 hover:bg-slate-800 hover:text-white'
           }`}
         >
           <Package className="w-4 h-4" />
-          <span>Catalogue Produit ({totalProducts})</span>
+          <span className="tabular-nums">Catalogue Produit ({totalProducts})</span>
         </button>
 
         <button
+          type="button"
           onClick={() => setActiveSubTab('categories')}
-          className={`flex items-center space-x-2 px-4 min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+          className={`flex items-center space-x-2 px-4 min-h-[44px] sm:min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
             activeSubTab === 'categories'
               ? 'bg-blue-600 text-white shadow-sm'
               : 'text-slate-400 hover:bg-slate-800 hover:text-white'
@@ -942,8 +1008,9 @@ export const ProductManager: React.FC = () => {
         </button>
 
         <button
+          type="button"
           onClick={() => setActiveSubTab('brands')}
-          className={`flex items-center space-x-2 px-4 min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+          className={`flex items-center space-x-2 px-4 min-h-[44px] sm:min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
             activeSubTab === 'brands'
               ? 'bg-blue-600 text-white shadow-sm'
               : 'text-slate-400 hover:bg-slate-800 hover:text-white'
@@ -954,8 +1021,9 @@ export const ProductManager: React.FC = () => {
         </button>
 
         <button
+          type="button"
           onClick={() => setActiveSubTab('units')}
-          className={`flex items-center space-x-2 px-4 min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+          className={`flex items-center space-x-2 px-4 min-h-[44px] sm:min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
             activeSubTab === 'units'
               ? 'bg-blue-600 text-white shadow-sm'
               : 'text-slate-400 hover:bg-slate-800 hover:text-white'
@@ -966,8 +1034,9 @@ export const ProductManager: React.FC = () => {
         </button>
 
         <button
+          type="button"
           onClick={() => setActiveSubTab('variations')}
-          className={`flex items-center space-x-2 px-4 min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+          className={`flex items-center space-x-2 px-4 min-h-[44px] sm:min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
             activeSubTab === 'variations'
               ? 'bg-blue-600 text-white shadow-sm'
               : 'text-slate-400 hover:bg-slate-800 hover:text-white'
@@ -979,15 +1048,16 @@ export const ProductManager: React.FC = () => {
 
         {canViewPurchases && (
           <button
+            type="button"
             onClick={() => setActiveSubTab('purchases')}
-            className={`flex items-center space-x-2 px-4 min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+            className={`flex items-center space-x-2 px-4 min-h-[44px] sm:min-h-[40px] py-2 rounded-lg text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
               activeSubTab === 'purchases'
                 ? 'bg-indigo-600 text-white shadow-sm'
                 : 'text-slate-400 hover:bg-slate-800 hover:text-white'
             }`}
           >
             <ShoppingBag className="w-4 h-4 shrink-0" />
-            <span>Achats &amp; Approvisionnements ({businessPurchases.length})</span>
+            <span className="tabular-nums">Achats &amp; Approvisionnements ({businessPurchases.length})</span>
           </button>
         )}
       </div>
@@ -996,15 +1066,16 @@ export const ProductManager: React.FC = () => {
       {activeSubTab === 'catalog' && (
         <div className="space-y-4">
           {/* Filter Bar */}
-          <div className="flex flex-col lg:flex-row items-center justify-between gap-3 bg-slate-900 p-3 rounded-xl border border-slate-800">
-            <div className="relative flex-1 w-full">
-              <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-900 p-3 rounded-xl border border-slate-800">
+            <div className="relative flex-1 min-w-0 w-full">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
               <input
                 type="text"
                 placeholder="Rechercher par nom, SKU, code-barres..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full bg-slate-800 text-white pl-9 pr-3 py-1.5 rounded-lg border border-slate-700 text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                aria-label="Rechercher un produit par nom, SKU ou code-barres"
+                className="w-full min-h-[44px] sm:min-h-[36px] bg-slate-800 text-white pl-9 pr-3 py-1.5 rounded-lg border border-slate-700 text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none"
               />
             </div>
 
@@ -1015,7 +1086,8 @@ export const ProductManager: React.FC = () => {
                 <select
                   value={selectedLocationFilter}
                   onChange={(e) => setSelectedLocationFilter(e.target.value)}
-                  className="min-w-0 flex-1 lg:flex-initial bg-slate-800 border border-slate-700 text-white text-xs rounded-lg p-2 sm:p-1.5 font-semibold focus:outline-none"
+                  aria-label="Filtrer par magasin"
+                  className="min-w-0 flex-1 lg:flex-initial min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                 >
                   <option value="all">Tous les magasins (Vue globale)</option>
                   {state.locations
@@ -1033,7 +1105,8 @@ export const ProductManager: React.FC = () => {
                 <select
                   value={stockFilterMode}
                   onChange={(e) => setStockFilterMode(e.target.value as any)}
-                  className="min-w-0 flex-1 lg:flex-initial bg-slate-800 border border-slate-700 text-white text-xs rounded-lg p-2 sm:p-1.5 font-semibold focus:outline-none"
+                  aria-label="Filtrer par disponibilité du stock"
+                  className="min-w-0 flex-1 lg:flex-initial min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                 >
                   <option value="all">Tous les articles</option>
                   <option value="low_stock">⚠️ Niveaux Critiques / Stock Faible</option>
@@ -1050,7 +1123,8 @@ export const ProductManager: React.FC = () => {
                     setSelectedCategory(e.target.value);
                     setSelectedSubCategory('all');
                   }}
-                  className="min-w-0 flex-1 lg:flex-initial bg-slate-800 border border-slate-700 text-white text-xs rounded-lg p-2 sm:p-1.5 font-semibold focus:outline-none"
+                  aria-label="Filtrer par catégorie"
+                  className="min-w-0 flex-1 lg:flex-initial min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                 >
                   <option value="all">Toutes les catégories</option>
                   {state.categories
@@ -1068,7 +1142,8 @@ export const ProductManager: React.FC = () => {
                 <select
                   value={selectedSubCategory}
                   onChange={(e) => setSelectedSubCategory(e.target.value)}
-                  className="min-w-0 flex-1 lg:flex-initial bg-slate-800 border border-slate-700 text-white text-xs rounded-lg p-2 sm:p-1.5 font-semibold focus:outline-none"
+                  aria-label="Filtrer par sous-catégorie"
+                  className="min-w-0 flex-1 lg:flex-initial min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                 >
                   <option value="all">Toutes les sous-catégories</option>
                   {(state.subCategories || [])
@@ -1089,14 +1164,43 @@ export const ProductManager: React.FC = () => {
                 </select>
               </div>
 
+              <div className="flex items-center gap-1.5 min-w-0">
+                <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                <select
+                  value={catalogSortBy}
+                  onChange={(e) =>
+                    setCatalogSortBy(
+                      e.target.value as
+                        | 'default'
+                        | 'name_asc'
+                        | 'name_desc'
+                        | 'price_desc'
+                        | 'price_asc'
+                        | 'stock_desc'
+                        | 'stock_asc'
+                    )
+                  }
+                  aria-label="Trier le catalogue produit"
+                  className="min-w-0 flex-1 lg:flex-initial min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                >
+                  <option value="default">Tri : Par défaut</option>
+                  <option value="name_asc">Nom A → Z</option>
+                  <option value="name_desc">Nom Z → A</option>
+                  <option value="price_desc">Prix vente décroissant</option>
+                  <option value="price_asc">Prix vente croissant</option>
+                  <option value="stock_desc">Stock décroissant</option>
+                  <option value="stock_asc">Stock croissant</option>
+                </select>
+              </div>
+
               <button
                 type="button"
                 onClick={handleDirectExportCatalogCSV}
-                className="sm:col-span-2 lg:col-span-1 flex items-center justify-center space-x-1.5 px-3 py-2 sm:py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white rounded-lg border border-slate-700 text-xs font-semibold transition-all shadow-xs cursor-pointer whitespace-nowrap"
+                className="sm:col-span-2 lg:col-span-1 flex items-center justify-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[36px] bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white rounded-lg border border-slate-700 text-xs font-semibold transition-all shadow-xs cursor-pointer whitespace-nowrap"
                 title={`Télécharger immédiatement le fichier CSV des ${filteredProducts.length} articles filtrés`}
               >
-                <Download className="w-3.5 h-3.5 text-blue-400" />
-                <span>Export CSV ({filteredProducts.length})</span>
+                <Download className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                <span className="tabular-nums">Export CSV ({filteredProducts.length})</span>
               </button>
             </div>
           </div>
@@ -1105,7 +1209,7 @@ export const ProductManager: React.FC = () => {
           {selectedProductIds.length > 0 && (
             <div className="bg-blue-950/80 border border-blue-500/50 p-3.5 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg shadow-blue-950/40 animate-in fade-in duration-150">
               <div className="flex flex-wrap items-center gap-2.5">
-                <span className="inline-flex items-center space-x-1.5 px-3 py-1 bg-blue-600 text-white font-bold rounded-lg text-xs shadow-xs">
+                <span className="inline-flex items-center space-x-1.5 px-3 min-h-[36px] sm:min-h-[30px] bg-blue-600 text-white font-bold rounded-lg text-xs shadow-xs tabular-nums">
                   <Check className="w-3.5 h-3.5 stroke-[3]" />
                   <span>
                     {selectedProductIds.length} produit{selectedProductIds.length > 1 ? 's' : ''} sélectionné{selectedProductIds.length > 1 ? 's' : ''}
@@ -1116,7 +1220,7 @@ export const ProductManager: React.FC = () => {
                   <button
                     type="button"
                     onClick={handleSelectAllFiltered}
-                    className="text-xs font-semibold text-blue-300 hover:text-white underline underline-offset-2 transition-colors cursor-pointer"
+                    className="inline-flex items-center px-2.5 min-h-[44px] sm:min-h-[30px] text-xs font-semibold text-blue-300 hover:text-white underline underline-offset-2 transition-colors cursor-pointer tabular-nums"
                   >
                     Sélectionner tous les {filteredProducts.length} produits filtrés
                   </button>
@@ -1125,7 +1229,7 @@ export const ProductManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleClearSelection}
-                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg text-xs font-medium border border-slate-700 transition-colors cursor-pointer"
+                  className="inline-flex items-center justify-center px-3 min-h-[44px] sm:min-h-[32px] bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg text-xs font-medium border border-slate-700 transition-colors cursor-pointer"
                 >
                   Désélectionner tout
                 </button>
@@ -1135,21 +1239,31 @@ export const ProductManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleExportSelectedCSV}
-                  className="flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold shadow-md shadow-blue-950 transition-all cursor-pointer whitespace-nowrap"
+                  className="flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3.5 min-h-[44px] sm:min-h-[36px] bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold shadow-md shadow-blue-950 transition-all cursor-pointer whitespace-nowrap"
                   title="Télécharger un fichier CSV contenant uniquement les produits sélectionnés"
                 >
-                  <Download className="w-4 h-4" />
-                  <span>Exporter la sélection (CSV)</span>
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span className="tabular-nums">Exporter la sélection CSV ({selectedProductIds.length})</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleOpenExportModal('xlsx', selectedProductIds)}
+                  className="flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3.5 min-h-[44px] sm:min-h-[36px] bg-slate-800 hover:bg-slate-700 text-emerald-300 hover:text-white rounded-xl text-xs font-bold border border-slate-700 transition-all cursor-pointer whitespace-nowrap"
+                  title="Exporter uniquement les produits sélectionnés en Excel (.xlsx) ou CSV personnalisé"
+                >
+                  <FileSpreadsheet className="w-4 h-4 shrink-0" />
+                  <span>Excel / Options</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setShowBulkDeleteModal(true)}
-                  className="flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3.5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold shadow-md shadow-rose-950 transition-all cursor-pointer whitespace-nowrap"
+                  className="flex-1 sm:flex-initial flex items-center justify-center space-x-1.5 px-3.5 min-h-[44px] sm:min-h-[36px] bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold shadow-md shadow-rose-950 transition-all cursor-pointer whitespace-nowrap"
                   title="Supprimer définitivement tous les produits sélectionnés"
                 >
-                  <Trash2 className="w-4 h-4" />
-                  <span>Supprimer la sélection ({selectedProductIds.length})</span>
+                  <Trash2 className="w-4 h-4 shrink-0" />
+                  <span className="tabular-nums">Supprimer ({selectedProductIds.length})</span>
                 </button>
               </div>
             </div>
@@ -1164,21 +1278,30 @@ export const ProductManager: React.FC = () => {
               <table className="w-full text-left text-xs min-w-[960px]">
               <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
                 <tr>
-                  <th className="p-3 w-10 text-center">
-                    <input
-                      type="checkbox"
-                      checked={isAllCurrentPageSelected}
-                      ref={(el) => {
-                        if (el) el.indeterminate = isSomeCurrentPageSelected;
-                      }}
-                      onChange={handleToggleSelectAllCurrentPage}
-                      className="w-4 h-4 rounded border-slate-700 bg-slate-800 text-blue-600 focus:ring-blue-500 cursor-pointer accent-blue-600"
+                  <th className="p-2 w-12 text-center">
+                    <label
+                      className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] cursor-pointer"
                       title={
                         isAllCurrentPageSelected
                           ? 'Désélectionner toute cette page'
                           : 'Sélectionner tous les produits de cette page'
                       }
-                    />
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isAllCurrentPageSelected}
+                        ref={(el) => {
+                          if (el) el.indeterminate = isSomeCurrentPageSelected;
+                        }}
+                        onChange={handleToggleSelectAllCurrentPage}
+                        aria-label={
+                          isAllCurrentPageSelected
+                            ? 'Désélectionner tous les produits de cette page'
+                            : 'Sélectionner tous les produits de cette page'
+                        }
+                        className="w-4 h-4 rounded border-slate-700 bg-slate-800 text-blue-600 focus:ring-blue-500 cursor-pointer accent-blue-600"
+                      />
+                    </label>
                   </th>
                   <th className="p-3">Produit</th>
                   <th className="p-3">SKU / Type</th>
@@ -1230,14 +1353,19 @@ export const ProductManager: React.FC = () => {
                           : 'hover:bg-slate-800/50'
                       }`}
                     >
-                      <td className="p-3 text-center">
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => handleToggleSelectProduct(prd.id)}
-                          className="w-4 h-4 rounded border-slate-700 bg-slate-800 text-blue-600 focus:ring-blue-500 cursor-pointer accent-blue-600"
+                      <td className="p-2 text-center">
+                        <label
+                          className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] cursor-pointer"
                           title={`Sélectionner ${prd.name}`}
-                        />
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => handleToggleSelectProduct(prd.id)}
+                            aria-label={`Sélectionner ${prd.name}`}
+                            className="w-4 h-4 rounded border-slate-700 bg-slate-800 text-blue-600 focus:ring-blue-500 cursor-pointer accent-blue-600"
+                          />
+                        </label>
                       </td>
                       <td className="p-3 font-semibold text-white flex items-center space-x-2.5">
                         {prd.image ? (
@@ -1254,7 +1382,7 @@ export const ProductManager: React.FC = () => {
                         <div>
                           <div className="font-bold text-slate-100">{prd.name}</div>
                           {prd.type === 'variable' && (
-                            <span className="text-[10px] text-blue-400">
+                            <span className="text-[10px] text-blue-400 tabular-nums">
                               {prd.variations?.length || 0} déclinaison(s)
                             </span>
                           )}
@@ -1281,33 +1409,34 @@ export const ProductManager: React.FC = () => {
                         <div className="text-[10px] text-slate-400 mt-0.5">{brd ? `Marque: ${brd.name}` : ''}</div>
                       </td>
 
-                      <td className="p-3 text-right font-medium text-slate-300">
+                      <td className="p-3 text-right font-medium text-slate-300 whitespace-nowrap tabular-nums">
                         {prd.purchasePrice.toLocaleString('fr-FR')}{' '}
                         {currentBusiness.currencySymbol}
                       </td>
 
-                      <td className="p-3 text-right font-bold text-amber-400">
+                      <td className="p-3 text-right font-bold text-amber-400 whitespace-nowrap tabular-nums">
                         +{prd.profitMargin}%
                       </td>
 
-                      <td className="p-3 text-right">
+                      <td className="p-3 text-right whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => handleOpenQuickPrice(prd)}
-                          className="group/price inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/80 border border-emerald-700/50 hover:border-emerald-500 text-emerald-300 transition-all font-black text-xs cursor-pointer shadow-sm"
+                          aria-label={`Modifier le prix de vente de ${prd.name}`}
+                          className="group/price inline-flex items-center space-x-1.5 px-2.5 min-h-[44px] sm:min-h-[30px] rounded-lg bg-emerald-950/60 hover:bg-emerald-900/80 border border-emerald-700/50 hover:border-emerald-500 text-emerald-300 transition-all font-black text-xs cursor-pointer shadow-sm tabular-nums"
                           title="Cliquer pour modifier directement le prix de vente"
                         >
                           <span>
                             {prd.sellingPrice.toLocaleString('fr-FR')}{' '}
                             {currentBusiness.currencySymbol}
                           </span>
-                          <Edit2 className="w-3 h-3 text-emerald-400 opacity-60 group-hover/price:opacity-100 group-hover/price:scale-110 transition-all" />
+                          <Edit2 className="w-3 h-3 text-emerald-400 opacity-60 group-hover/price:opacity-100 group-hover/price:scale-110 transition-all shrink-0" />
                         </button>
                       </td>
 
-                      <td className="p-3 text-center">
+                      <td className="p-3 text-center whitespace-nowrap">
                         <span
-                          className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold ${
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold tabular-nums ${
                             currentStock <= 0
                               ? 'bg-rose-950 text-rose-400 border border-rose-800'
                               : currentStock <= prd.alertQuantity
@@ -1318,75 +1447,92 @@ export const ProductManager: React.FC = () => {
                           {currentStock} unité{currentStock > 1 ? 's' : ''}
                         </span>
                         {selectedLocationFilter !== 'all' && (
-                          <div className="text-[9px] text-slate-500 mt-0.5">
+                          <div className="text-[9px] text-slate-500 mt-0.5 tabular-nums">
                             Total réseau: {totalGlobalStock}
                           </div>
                         )}
                       </td>
 
-                      <td className="p-3 text-center">
+                      <td className="p-3 text-center whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => handleOpenQuickAlertThreshold(prd)}
-                          className="group/alert inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-slate-800/80 hover:bg-amber-950/70 border border-slate-700 hover:border-amber-500/70 text-slate-300 hover:text-amber-300 transition-all text-xs font-bold"
+                          aria-label={`Modifier le seuil d'alerte de ${prd.name}`}
+                          className="group/alert inline-flex items-center space-x-1.5 px-2.5 min-h-[44px] sm:min-h-[30px] rounded-lg bg-slate-800/80 hover:bg-amber-950/70 border border-slate-700 hover:border-amber-500/70 text-slate-300 hover:text-amber-300 transition-all text-xs font-bold tabular-nums cursor-pointer"
                           title="Modifier le seuil critique d'alerte pour ce produit"
                         >
-                          <AlertTriangle className={`w-3 h-3 ${currentStock <= prd.alertQuantity ? 'text-amber-400 animate-pulse' : 'text-slate-400'}`} />
+                          <AlertTriangle className={`w-3 h-3 shrink-0 ${currentStock <= prd.alertQuantity ? 'text-amber-400 animate-pulse' : 'text-slate-400'}`} />
                           <span>{prd.alertQuantity} u</span>
-                          <Edit2 className="w-2.5 h-2.5 opacity-50 group-hover/alert:opacity-100" />
+                          <Edit2 className="w-2.5 h-2.5 opacity-50 group-hover/alert:opacity-100 shrink-0" />
                         </button>
                       </td>
 
-                      <td className="p-3 text-right space-x-1">
-                        <button
-                          onClick={() => handleOpenQuickAlertThreshold(prd)}
-                          className="p-1.5 bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white rounded-lg border border-amber-500/30 text-xs transition-colors"
-                          title="Définir le seuil d'alerte stock bas"
-                        >
-                          <AlertTriangle className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => handleOpenQuickPrice(prd)}
-                          className="p-1.5 bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white rounded-lg border border-emerald-500/30 text-xs transition-colors"
-                          title="Modifier le prix de vente"
-                        >
-                          <Coins className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => handleOpenEditProduct(prd)}
-                          className="p-1.5 bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg border border-blue-500/30 text-xs transition-colors"
-                          title="Modifier le produit"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => setProductToDelete(prd)}
-                          className="p-1.5 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white rounded-lg border border-rose-500/30 text-xs transition-colors"
-                          title="Supprimer le produit"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => setStockTransferProduct(prd)}
-                          className="p-1.5 bg-slate-800 hover:bg-slate-700 text-blue-300 rounded-lg border border-slate-700 text-xs"
-                          title="Transférer le stock entre magasins"
-                        >
-                          <ArrowRightLeft className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => setStockAdjProduct(prd)}
-                          className="p-1.5 bg-slate-800 hover:bg-slate-700 text-amber-300 rounded-lg border border-slate-700 text-xs"
-                          title="Ajuster le stock"
-                        >
-                          <Sliders className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => setBarcodeProduct(prd)}
-                          className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 text-xs"
-                          title="Générer code-barres"
-                        >
-                          <Barcode className="w-3.5 h-3.5" />
-                        </button>
+                      <td className="p-3 text-right">
+                        <div className="inline-flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenQuickAlertThreshold(prd)}
+                            aria-label={`Définir le seuil d'alerte stock bas pour ${prd.name}`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[30px] sm:min-h-[30px] bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white rounded-lg border border-amber-500/30 text-xs transition-colors cursor-pointer"
+                            title="Définir le seuil d'alerte stock bas"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenQuickPrice(prd)}
+                            aria-label={`Modifier le prix de vente de ${prd.name}`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[30px] sm:min-h-[30px] bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white rounded-lg border border-emerald-500/30 text-xs transition-colors cursor-pointer"
+                            title="Modifier le prix de vente"
+                          >
+                            <Coins className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditProduct(prd)}
+                            aria-label={`Modifier le produit ${prd.name}`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[30px] sm:min-h-[30px] bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg border border-blue-500/30 text-xs transition-colors cursor-pointer"
+                            title="Modifier le produit"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setProductToDelete(prd)}
+                            aria-label={`Supprimer le produit ${prd.name}`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[30px] sm:min-h-[30px] bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white rounded-lg border border-rose-500/30 text-xs transition-colors cursor-pointer"
+                            title="Supprimer le produit"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setStockTransferProduct(prd)}
+                            aria-label={`Transférer le stock de ${prd.name}`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[30px] sm:min-h-[30px] bg-slate-800 hover:bg-slate-700 text-blue-300 rounded-lg border border-slate-700 text-xs cursor-pointer"
+                            title="Transférer le stock entre magasins"
+                          >
+                            <ArrowRightLeft className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setStockAdjProduct(prd)}
+                            aria-label={`Ajuster le stock de ${prd.name}`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[30px] sm:min-h-[30px] bg-slate-800 hover:bg-slate-700 text-amber-300 rounded-lg border border-slate-700 text-xs cursor-pointer"
+                            title="Ajuster le stock"
+                          >
+                            <Sliders className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setBarcodeProduct(prd)}
+                            aria-label={`Générer code-barres pour ${prd.name}`}
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[30px] sm:min-h-[30px] bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg border border-slate-700 text-xs cursor-pointer"
+                            title="Générer code-barres"
+                          >
+                            <Barcode className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -2031,7 +2177,7 @@ export const ProductManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowPurchaseCsvImportModal(true)}
-                  className="flex items-center space-x-2 px-3.5 min-h-[40px] bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-colors shadow-sm cursor-pointer whitespace-nowrap"
+                  className="flex items-center space-x-2 px-3.5 min-h-[44px] sm:min-h-[40px] bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-colors shadow-sm cursor-pointer whitespace-nowrap"
                 >
                   <Upload className="w-4 h-4" />
                   <span>Importer un fichier CSV</span>
@@ -2041,10 +2187,10 @@ export const ProductManager: React.FC = () => {
               <button
                 type="button"
                 onClick={handleDirectExportPurchasesCSV}
-                className="flex items-center space-x-2 px-3.5 min-h-[40px] bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition-colors shadow-sm cursor-pointer whitespace-nowrap"
+                className="flex items-center space-x-2 px-3.5 min-h-[44px] sm:min-h-[40px] bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-xs font-bold transition-colors shadow-sm cursor-pointer whitespace-nowrap"
               >
                 <Download className="w-4 h-4" />
-                <span>Exporter CSV ({filteredBusinessPurchases.length})</span>
+                <span className="tabular-nums">Exporter CSV ({filteredBusinessPurchases.length})</span>
               </button>
 
               <button
@@ -2196,7 +2342,7 @@ export const ProductManager: React.FC = () => {
                     <button
                       type="button"
                       onClick={handleSelectAllFilteredPurchases}
-                      className="px-2.5 py-1 min-h-[36px] sm:min-h-[28px] bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 rounded-lg border border-indigo-400/40 font-semibold transition-colors cursor-pointer"
+                      className="px-2.5 py-1 min-h-[44px] sm:min-h-[28px] bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 rounded-lg border border-indigo-400/40 font-semibold transition-colors cursor-pointer"
                     >
                       Sélectionner tous les {filteredBusinessPurchases.length} bons filtrés
                     </button>
@@ -2207,7 +2353,7 @@ export const ProductManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleDirectExportSelectedPurchasesCSV}
-                  className="flex items-center space-x-1.5 px-3 min-h-[40px] sm:min-h-[32px] bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-lg transition-colors cursor-pointer"
+                  className="flex items-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[32px] bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-lg transition-colors cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span className="tabular-nums">
@@ -2221,7 +2367,7 @@ export const ProductManager: React.FC = () => {
                     setExportSelectedPurchasesOnly(true);
                     setShowPurchaseCsvExportModal(true);
                   }}
-                  className="flex items-center space-x-1.5 px-3 min-h-[40px] sm:min-h-[32px] bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-lg border border-slate-700 transition-colors cursor-pointer"
+                  className="flex items-center space-x-1.5 px-3 min-h-[44px] sm:min-h-[32px] bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold rounded-lg border border-slate-700 transition-colors cursor-pointer"
                 >
                   <Sliders className="w-3.5 h-3.5 text-indigo-400" />
                   <span>Options CSV sélection</span>
@@ -2230,7 +2376,7 @@ export const ProductManager: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleClearPurchaseSelection}
-                  className="px-3 min-h-[40px] sm:min-h-[32px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 font-semibold rounded-lg border border-slate-700 transition-colors cursor-pointer"
+                  className="px-3 min-h-[44px] sm:min-h-[32px] bg-slate-800/80 hover:bg-slate-700 text-slate-300 font-semibold rounded-lg border border-slate-700 transition-colors cursor-pointer"
                 >
                   Tout désélectionner
                 </button>
@@ -2251,7 +2397,7 @@ export const ProductManager: React.FC = () => {
                       <button
                         type="button"
                         onClick={handleToggleSelectPurchasePage}
-                        className="inline-flex items-center justify-center min-w-[32px] min-h-[32px] text-slate-300 hover:text-white cursor-pointer"
+                        className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] text-slate-300 hover:text-white cursor-pointer"
                         aria-label={
                           isAllPurchasePageSelected
                             ? 'Désélectionner les achats de cette page'
@@ -2303,11 +2449,11 @@ export const ProductManager: React.FC = () => {
                           isSelected ? 'bg-indigo-950/30 hover:bg-indigo-950/45' : 'hover:bg-slate-800/40'
                         }`}
                       >
-                        <td className="py-3 px-2.5 text-center">
+                        <td className="py-2 sm:py-3 px-2.5 text-center">
                           <button
                             type="button"
                             onClick={() => handleToggleSelectPurchaseRow(purchase.id)}
-                            className="inline-flex items-center justify-center min-w-[32px] min-h-[32px] text-slate-300 hover:text-white cursor-pointer"
+                            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] sm:min-w-[32px] sm:min-h-[32px] text-slate-300 hover:text-white cursor-pointer"
                             aria-label={`Sélectionner le bon ${purchase.referenceNo}`}
                           >
                             {isSelected ? (
