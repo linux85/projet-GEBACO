@@ -180,12 +180,47 @@ function stripUndefinedFields<T extends Record<string, any>>(obj: T): T {
   return out as T;
 }
 
+function pickAllowedFields(obj: Record<string, any>, allowedKeys: readonly string[]): Record<string, any> {
+  const out: Record<string, any> = {};
+  for (const key of allowedKeys) {
+    if (obj[key] !== undefined) {
+      out[key] = obj[key];
+    }
+  }
+  return out;
+}
+
+function safeNonNegNum(val: unknown, fallback = 0): number {
+  const num = Number(val);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
+function safeFiniteNum(val: unknown, fallback = 0): number {
+  const num = Number(val);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function sanitizeIdOrFallback(val: unknown, fallback: string): string {
+  const s = typeof val === 'string' ? val.trim() : '';
+  return VALID_ID_REGEX.test(s) ? s : fallback;
+}
+
+function sanitizeOptId(val: unknown): string | undefined {
+  const s = typeof val === 'string' ? val.trim() : '';
+  return VALID_ID_REGEX.test(s) ? s : undefined;
+}
+
 function sanitizeUsersForCloud<T extends Record<string, any>>(users: T[] = []): T[] {
   return users.map((u) => {
     if (!u || typeof u !== 'object') return u;
     const { passwordHash: _hash, password: _plain, ...rest } = u as any;
     return stripUndefinedFields({
       ...rest,
+      locationIds: Array.isArray(rest.locationIds)
+        ? rest.locationIds.filter((id: unknown) => typeof id === 'string' && VALID_ID_REGEX.test(id))
+        : [],
       hasPassword: Boolean(u.hasPassword || _hash),
     }) as T;
   });
@@ -245,7 +280,7 @@ export async function syncUserAccessDirectory(
   if (!isRoot && !auth.currentUser.emailVerified) return;
 
   const usersToSync = (shared.users || []).filter((u) => {
-    if (!u || !u.firebaseUid || !/^[a-zA-Z0-9_-]{1,128}$/.test(u.firebaseUid)) return false;
+    if (!u || !u.firebaseUid || !VALID_ID_REGEX.test(u.firebaseUid)) return false;
     if (targetBusinessId && u.businessId !== targetBusinessId) return false;
     // Non-root tenant admins cannot modify their own /user_access entry (anti-self-escalation)
     if (!isRoot && u.firebaseUid === auth.currentUser?.uid) return false;
@@ -279,28 +314,23 @@ export async function syncUserAccessDirectory(
   }
 }
 
-/**
- * Save ERP Shared Data to Firebase Firestore.
- * - Root admin persists `master_erp_state`, mirrors active tenant `erp_state/{businessId}`, and updates `user_access`.
- * - Non-root verified users persist ONLY their isolated tenant document `erp_state/{businessId}`.
- */
-export async function saveERPStateToCloud(
+async function saveERPStateToCloudInternal(
   state: ERPState | ERPSharedData,
   explicitUpdatedAt?: string,
   options?: { businessId?: string }
-): Promise<boolean> {
+): Promise<{ ok: boolean; skippedDueToSize?: boolean; error?: string }> {
   let targetDocId = CLOUD_MASTER_DOC_ID;
   let path = `${CLOUD_STATE_COLLECTION}/${CLOUD_MASTER_DOC_ID}`;
 
   try {
     await auth.authStateReady().catch(() => {});
     if (!auth.currentUser) {
-      return false;
+      return { ok: false, error: 'Authentification Firebase requise.' };
     }
 
     const isRoot = isCurrentFirebaseRootAdmin();
     if (!isRoot && !auth.currentUser.emailVerified) {
-      return false;
+      return { ok: false, error: 'Adresse email Firebase non vérifiée.' };
     }
 
     const rawShared: ERPSharedData =
@@ -327,7 +357,7 @@ export async function saveERPStateToCloud(
         console.warn(
           `ERP cloud payload size (${payload.length} chars) exceeds Firestore 1MB limit; changes remain persisted locally.`
         );
-        return false;
+        return { ok: false, skippedDueToSize: true, error: 'Payload > 1 Mo' };
       }
 
       await setDoc(
@@ -340,7 +370,7 @@ export async function saveERPStateToCloud(
         },
         { merge: true }
       );
-      return true;
+      return { ok: true };
     }
 
     // Root Admin: save master_erp_state
@@ -349,7 +379,7 @@ export async function saveERPStateToCloud(
       console.warn(
         `ERP cloud payload size (${masterPayload.length} chars) exceeds Firestore 1MB limit; changes remain persisted locally.`
       );
-      return false;
+      return { ok: false, skippedDueToSize: true, error: 'Payload > 1 Mo' };
     }
 
     await setDoc(
@@ -382,13 +412,27 @@ export async function saveERPStateToCloud(
     }
     await syncUserAccessDirectory(sanitizedShared).catch(() => {});
 
-    return true;
-  } catch (err) {
+    return { ok: true };
+  } catch (err: any) {
     if (auth.currentUser) {
       handleFirestoreError(err, OperationType.WRITE, path);
     }
-    return false;
+    return { ok: false, error: err?.message || 'Échec de la sauvegarde dans erp_state' };
   }
+}
+
+/**
+ * Save ERP Shared Data to Firebase Firestore.
+ * - Root admin persists `master_erp_state`, mirrors active tenant `erp_state/{businessId}`, and updates `user_access`.
+ * - Non-root verified users persist ONLY their isolated tenant document `erp_state/{businessId}`.
+ */
+export async function saveERPStateToCloud(
+  state: ERPState | ERPSharedData,
+  explicitUpdatedAt?: string,
+  options?: { businessId?: string }
+): Promise<boolean> {
+  const res = await saveERPStateToCloudInternal(state, explicitUpdatedAt, options);
+  return res.ok;
 }
 
 /**
@@ -513,7 +557,7 @@ export interface FirestoreEntityStats {
 
 /**
  * Synchronize ERP entities to both state doc and individual Firestore collections
- * while strictly respecting multi-tenant businessId & role scoping.
+ * while strictly respecting multi-tenant businessId, store, and RBAC scoping.
  */
 export async function syncAllEntitiesToFirestore(
   state: ERPState,
@@ -530,12 +574,42 @@ export async function syncAllEntitiesToFirestore(
       throw new Error('Veuillez vérifier votre adresse email avant de synchroniser avec Firestore.');
     }
 
-    const activeBizId = state.currentBusinessId || state.businesses?.[0]?.id || 'biz-1';
+    let accessProfile: CloudUserAccessProfile | null = null;
+    if (!isRoot) {
+      accessProfile = await fetchCurrentUserAccessProfile();
+      if (!accessProfile || !accessProfile.isActive) {
+        throw new Error(
+          'Profil d’accès Firestore (/user_access) introuvable ou inactif. Demandez à l’administrateur principal de synchroniser votre compte.'
+        );
+      }
+    }
 
-    if (onProgress) onProgress('Sauvegarde de l\'état ERP dans Firestore...');
-    const masterSaved = await saveERPStateToCloud(state, undefined, { businessId: activeBizId });
-    if (!masterSaved) {
-      throw new Error('Échec de la synchronisation de l\'état maître');
+    const activeBizId =
+      (!isRoot && accessProfile?.businessId) ||
+      state.currentBusinessId ||
+      state.businesses?.[0]?.id ||
+      'biz-1';
+
+    const allowedPerms = new Set(accessProfile?.permissions || []);
+    const canSync = (requiredPerms: string[]): boolean =>
+      isRoot || requiredPerms.some((p) => allowedPerms.has(p));
+
+    const allowedLocIds =
+      !isRoot &&
+      accessProfile &&
+      Array.isArray(accessProfile.locationIds) &&
+      accessProfile.locationIds.length > 0 &&
+      !accessProfile.locationIds.includes('all')
+        ? new Set(accessProfile.locationIds)
+        : null;
+
+    const canSyncLoc = (locationId?: string): boolean =>
+      !allowedLocIds || Boolean(locationId && allowedLocIds.has(locationId));
+
+    if (onProgress) onProgress("Sauvegarde de l'état ERP dans Firestore...");
+    const masterSaveRes = await saveERPStateToCloudInternal(state, undefined, { businessId: activeBizId });
+    if (!masterSaveRes.ok && !masterSaveRes.skippedDueToSize) {
+      throw new Error(masterSaveRes.error || "Échec de la synchronisation de l'état maître");
     }
 
     let totalSynced = 0;
@@ -545,58 +619,478 @@ export async function syncAllEntitiesToFirestore(
       return items.filter((item) => (item.businessId ?? item.id) === activeBizId);
     };
 
-    const syncCollection = async <T extends { id: string }>(
+    const syncCollection = async (
       collectionName: string,
-      items: T[],
+      items: Record<string, any>[],
       label: string
     ) => {
-      if (!items || items.length === 0) return;
-      if (onProgress) onProgress(`Synchronisation de la collection ${label} (${items.length} éléments)...`);
+      const validItems = items.filter((item) => item && typeof item.id === 'string' && VALID_ID_REGEX.test(item.id));
+      if (validItems.length === 0) return;
+      if (onProgress) onProgress(`Synchronisation de la collection ${label} (${validItems.length} éléments)...`);
 
       const batchSize = 400;
-      for (let i = 0; i < items.length; i += batchSize) {
+      for (let i = 0; i < validItems.length; i += batchSize) {
         const batch = writeBatch(db);
-        const chunk = items.slice(i, i + batchSize);
+        const chunk = validItems.slice(i, i + batchSize);
         chunk.forEach((item) => {
-          const cleanItem = stripUndefinedFields(item as Record<string, any>);
+          const cleanItem = stripUndefinedFields(item);
           const docRef = doc(db, collectionName, item.id);
           batch.set(docRef, cleanItem, { merge: true });
         });
-        await batch.commit();
+        try {
+          await batch.commit();
+        } catch (batchErr: any) {
+          handleFirestoreError(batchErr, OperationType.WRITE, collectionName);
+          const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+          throw new Error(`${msg} (collection /${collectionName})`);
+        }
       }
-      totalSynced += items.length;
+      totalSynced += validItems.length;
     };
 
-    const sanitizedUsers = sanitizeUsersForCloud(filterByTenant(state.users));
-    const syncableRoles = isRoot
-      ? state.roles
-      : (state.roles || []).filter((r) => r.businessId === activeBizId && !r.isPredefined);
-    const syncableSubCategories = (state.subCategories || [])
-      .filter((sc) => isRoot || !sc.businessId || sc.businessId === activeBizId)
-      .map((sc) => ({ ...sc, businessId: sc.businessId || activeBizId }));
+    const defaultUnitId =
+      state.units.find((u) => u.businessId === activeBizId)?.id || state.units[0]?.id || 'unit-1';
+    const defaultLocId =
+      state.locations.find((l) => l.businessId === activeBizId)?.id || state.locations[0]?.id || 'loc-1';
 
-    await syncCollection('businesses', isRoot ? state.businesses : state.businesses.filter((b) => b.id === activeBizId), 'Entreprises');
-    await syncCollection('locations', filterByTenant(state.locations), 'Magasins & Emplacements');
-    await syncCollection('users', sanitizedUsers, 'Utilisateurs');
-    await syncCollection('roles', syncableRoles, 'Rôles & Permissions');
-    await syncCollection('contacts', filterByTenant(state.contacts), 'Contacts & Clients');
-    await syncCollection('products', filterByTenant(state.products), 'Catalogue Produits');
-    await syncCollection('categories', filterByTenant(state.categories), 'Catégories');
-    await syncCollection('sub_categories', syncableSubCategories, 'Sous-Catégories');
-    await syncCollection('brands', filterByTenant(state.brands), 'Marques');
-    await syncCollection('units', filterByTenant(state.units), 'Unités de mesure');
-    await syncCollection('variation_templates', filterByTenant(state.variationTemplates || []), 'Modèles de Variantes');
-    await syncCollection('purchases', filterByTenant(state.purchases), 'Achats & Commandes Fournisseurs');
-    await syncCollection('sales', filterByTenant(state.sales), 'Ventes & Factures POS');
-    await syncCollection('expenses', filterByTenant(state.expenses), 'Dépenses');
-    await syncCollection('expense_categories', filterByTenant(state.expenseCategories), 'Catégories de Dépenses');
-    await syncCollection('stock_adjustments', filterByTenant(state.stockAdjustments), 'Ajustements de stock');
-    await syncCollection('stock_transfers', filterByTenant(state.stockTransfers || []), 'Transferts inter-magasins');
-    await syncCollection('stock_inventories', filterByTenant(state.stockInventories || []), 'Inventaires physiques');
-    await syncCollection('register_logs', filterByTenant(state.registerLogs || []), 'Sessions de caisse');
-    await syncCollection('barcode_settings', filterByTenant(state.barcodeSettings || []), 'Paramètres Codes-Barres');
+    if (canSync(['manage_businesses'])) {
+      const rawBusinesses = isRoot
+        ? state.businesses
+        : state.businesses.filter((b) => b.id === activeBizId);
+      const syncableBusinesses = rawBusinesses.map((b) =>
+        pickAllowedFields(
+          {
+            ...b,
+            name: String(b.name || 'Entreprise').slice(0, 200),
+            currencySymbol: String(b.currencySymbol || 'FCFA').slice(0, 16),
+            currencyCode: String(b.currencyCode || 'XOF').slice(0, 16),
+            defaultProfitMargin:
+              b.defaultProfitMargin !== undefined ? safeNonNegNum(b.defaultProfitMargin) : undefined,
+          },
+          [
+            'id', 'name', 'logo', 'currencySymbol', 'currencyCode', 'currency',
+            'timezone', 'financialYearStartMonth', 'defaultProfitMargin',
+            'taxNumber', 'phone', 'email', 'address', 'skuPrefix', 'createdAt',
+          ]
+        )
+      );
+      await syncCollection('businesses', syncableBusinesses, 'Entreprises');
+    }
 
-    await syncUserAccessDirectory(state, isRoot ? undefined : activeBizId).catch(() => {});
+    if (canSync(['manage_locations'])) {
+      const syncableLocations = filterByTenant(state.locations)
+        .filter((l) => canSyncLoc(l.id))
+        .map((l) =>
+          pickAllowedFields(
+            {
+              ...l,
+              businessId: sanitizeIdOrFallback(l.businessId, activeBizId),
+              name: String(l.name || 'Magasin').slice(0, 200),
+              code: l.code !== undefined && l.code !== null ? String(l.code).slice(0, 64) : undefined,
+            },
+            [
+              'id', 'businessId', 'name', 'code', 'address', 'city',
+              'country', 'phone', 'email', 'invoiceLayout', 'isDefault',
+            ]
+          )
+        );
+      await syncCollection('locations', syncableLocations, 'Magasins & Emplacements');
+    }
+
+    if (canSync(['manage_users'])) {
+      const syncableUsers = sanitizeUsersForCloud(filterByTenant(state.users)).map((u: any) =>
+        pickAllowedFields(
+          {
+            ...u,
+            businessId: sanitizeIdOrFallback(u.businessId, activeBizId),
+            name: String(u.name || u.email || 'Utilisateur').slice(0, 200),
+            email: String(u.email || 'user@gebaco.local').slice(0, 254),
+            roleId: sanitizeIdOrFallback(u.roleId, 'role-cashier'),
+            firebaseUid: sanitizeOptId(u.firebaseUid),
+          },
+          [
+            'id', 'businessId', 'name', 'email', 'firebaseUid',
+            'hasPassword', 'passwordUpdatedAt', 'roleId', 'locationIds',
+            'phone', 'isActive', 'status', 'avatar', 'twoFactorEnabled',
+          ]
+        )
+      );
+      await syncCollection('users', syncableUsers, 'Utilisateurs');
+    }
+
+    if (canSync(['manage_roles'])) {
+      const rawRoles = isRoot
+        ? state.roles
+        : (state.roles || []).filter((r) => r.businessId === activeBizId && !r.isPredefined);
+      const syncableRoles = rawRoles.map((r) =>
+        pickAllowedFields(
+          {
+            ...r,
+            businessId: sanitizeOptId(r.businessId),
+            name: String(r.name || 'Rôle').slice(0, 120),
+            permissions: Array.isArray(r.permissions) ? r.permissions : [],
+          },
+          ['id', 'businessId', 'name', 'isPredefined', 'description', 'permissions']
+        )
+      );
+      await syncCollection('roles', syncableRoles, 'Rôles & Permissions');
+    }
+
+    if (canSync(['manage_contacts'])) {
+      const syncableContacts = filterByTenant(state.contacts).map((c) =>
+        pickAllowedFields(
+          {
+            ...c,
+            businessId: sanitizeIdOrFallback(c.businessId, activeBizId),
+            name: String(c.name || 'Contact').slice(0, 200),
+            phone: c.phone !== undefined && c.phone !== null ? String(c.phone).slice(0, 40) : '',
+            creditLimit: c.creditLimit !== undefined ? safeNonNegNum(c.creditLimit) : undefined,
+            paymentTermsDays:
+              c.paymentTermsDays !== undefined ? safeNonNegNum(c.paymentTermsDays) : undefined,
+            currentBalance:
+              c.currentBalance !== undefined ? safeFiniteNum(c.currentBalance) : undefined,
+          },
+          [
+            'id', 'businessId', 'type', 'name', 'companyName', 'email', 'phone',
+            'address', 'taxNumber', 'creditLimit', 'paymentTermsDays',
+            'currentBalance', 'isDefaultWalkIn',
+          ]
+        )
+      );
+      await syncCollection('contacts', syncableContacts, 'Contacts & Clients');
+    }
+
+    if (canSync(['manage_products'])) {
+      const syncableProducts = filterByTenant(state.products).map((p) =>
+        pickAllowedFields(
+          {
+            ...p,
+            businessId: sanitizeIdOrFallback(p.businessId, activeBizId),
+            name: String(p.name || p.sku || 'Produit').slice(0, 250),
+            sku: String(p.sku || p.id).slice(0, 128),
+            barcode:
+              p.barcode !== undefined && p.barcode !== null && String(p.barcode).trim() !== ''
+                ? String(p.barcode).slice(0, 128)
+                : undefined,
+            brandId: sanitizeOptId(p.brandId),
+            categoryId: sanitizeOptId(p.categoryId),
+            subCategoryId: sanitizeOptId(p.subCategoryId),
+            unitId: sanitizeIdOrFallback(p.unitId, defaultUnitId),
+            variationTemplateId: sanitizeOptId(p.variationTemplateId),
+            alertQuantity:
+              p.alertQuantity !== undefined ? safeNonNegNum(p.alertQuantity) : undefined,
+            taxRate:
+              p.taxRate !== undefined
+                ? Math.min(100, Math.max(0, safeNonNegNum(p.taxRate)))
+                : undefined,
+            purchasePrice:
+              p.purchasePrice !== undefined ? safeNonNegNum(p.purchasePrice) : undefined,
+            profitMargin:
+              p.profitMargin !== undefined
+                ? Math.max(-100, safeFiniteNum(p.profitMargin))
+                : undefined,
+            sellingPrice: safeNonNegNum(p.sellingPrice, 0),
+          },
+          [
+            'id', 'businessId', 'name', 'type', 'sku', 'barcode', 'brandId',
+            'categoryId', 'subCategoryId', 'unitId', 'image', 'description',
+            'alertQuantity', 'taxRate', 'purchasePrice', 'profitMargin',
+            'sellingPrice', 'locationStock', 'variations', 'variationTemplateId',
+          ]
+        )
+      );
+      await syncCollection('products', syncableProducts, 'Catalogue Produits');
+
+      const syncableCategories = filterByTenant(state.categories).map((c) =>
+        pickAllowedFields(
+          {
+            ...c,
+            businessId: sanitizeIdOrFallback(c.businessId, activeBizId),
+            name: String(c.name || 'Catégorie').slice(0, 200),
+            code: c.code !== undefined && c.code !== null ? String(c.code).slice(0, 64) : undefined,
+          },
+          ['id', 'businessId', 'name', 'description', 'code', 'shortName', 'allowDecimal']
+        )
+      );
+      await syncCollection('categories', syncableCategories, 'Catégories');
+
+      const syncableSubCategories = (state.subCategories || [])
+        .filter((sc) => isRoot || !sc.businessId || sc.businessId === activeBizId)
+        .map((sc) =>
+          pickAllowedFields(
+            {
+              ...sc,
+              businessId: sanitizeIdOrFallback(sc.businessId, activeBizId),
+              categoryId: sanitizeIdOrFallback(sc.categoryId, 'cat-1'),
+              name: String(sc.name || 'Sous-catégorie').slice(0, 200),
+              code: sc.code !== undefined && sc.code !== null ? String(sc.code).slice(0, 64) : undefined,
+            },
+            ['id', 'businessId', 'categoryId', 'name', 'code']
+          )
+        );
+      await syncCollection('sub_categories', syncableSubCategories, 'Sous-Catégories');
+
+      const syncableBrands = filterByTenant(state.brands).map((b) =>
+        pickAllowedFields(
+          {
+            ...b,
+            businessId: sanitizeIdOrFallback(b.businessId, activeBizId),
+            name: String(b.name || 'Marque').slice(0, 200),
+          },
+          ['id', 'businessId', 'name', 'description', 'code', 'shortName', 'allowDecimal']
+        )
+      );
+      await syncCollection('brands', syncableBrands, 'Marques');
+
+      const syncableUnits = filterByTenant(state.units).map((u) =>
+        pickAllowedFields(
+          {
+            ...u,
+            businessId: sanitizeIdOrFallback(u.businessId, activeBizId),
+            name: String(u.name || 'Pièce').slice(0, 200),
+            shortName: u.shortName !== undefined ? String(u.shortName).slice(0, 32) : undefined,
+          },
+          ['id', 'businessId', 'name', 'description', 'code', 'shortName', 'allowDecimal']
+        )
+      );
+      await syncCollection('units', syncableUnits, 'Unités de mesure');
+
+      const syncableTemplates = filterByTenant(state.variationTemplates || []).map((vt) =>
+        pickAllowedFields(
+          {
+            ...vt,
+            businessId: sanitizeIdOrFallback(vt.businessId, activeBizId),
+            name: String(vt.name || 'Variante').slice(0, 200),
+            values: Array.isArray(vt.values)
+              ? vt.values.map((v) => String(v || '').trim()).filter(Boolean).slice(0, 100)
+              : [],
+          },
+          ['id', 'businessId', 'name', 'values']
+        )
+      );
+      await syncCollection('variation_templates', syncableTemplates, 'Modèles de Variantes');
+    }
+
+    if (canSync(['manage_purchases'])) {
+      const syncablePurchases = filterByTenant(state.purchases)
+        .filter((p) => canSyncLoc(p.locationId))
+        .map((p) =>
+          pickAllowedFields(
+            {
+              ...p,
+              businessId: sanitizeIdOrFallback(p.businessId, activeBizId),
+              locationId: sanitizeIdOrFallback(p.locationId, defaultLocId),
+              supplierId: sanitizeIdOrFallback(p.supplierId, 'cnt-2'),
+              referenceNo: String(p.referenceNo || p.id).slice(0, 128),
+              discountAmount: safeNonNegNum(p.discountAmount),
+              taxAmount: safeNonNegNum(p.taxAmount),
+              totalAmount: safeNonNegNum(p.totalAmount),
+              paidAmount: safeNonNegNum(p.paidAmount),
+              dueAmount: safeNonNegNum(p.dueAmount),
+            },
+            [
+              'id', 'businessId', 'locationId', 'supplierId', 'referenceNo',
+              'purchaseDate', 'paymentDueDate', 'status', 'paymentStatus', 'items',
+              'discountAmount', 'taxAmount', 'totalAmount', 'paidAmount', 'dueAmount', 'notes',
+            ]
+          )
+        );
+      await syncCollection('purchases', syncablePurchases, 'Achats & Commandes Fournisseurs');
+    }
+
+    if (canSync(['manage_sales'])) {
+      const syncableSales = filterByTenant(state.sales)
+        .filter((s) => canSyncLoc(s.locationId))
+        .map((s) =>
+          pickAllowedFields(
+            {
+              ...s,
+              businessId: sanitizeIdOrFallback(s.businessId, activeBizId),
+              locationId: sanitizeIdOrFallback(s.locationId, defaultLocId),
+              customerId: sanitizeIdOrFallback(s.customerId, 'cnt-walkin'),
+              userId: sanitizeOptId(s.userId),
+              invoiceNo: String(s.invoiceNo || s.id).slice(0, 128),
+              discountAmount: safeNonNegNum(s.discountAmount),
+              taxAmount: safeNonNegNum(s.taxAmount),
+              totalAmount: safeNonNegNum(s.totalAmount),
+              paidAmount: safeNonNegNum(s.paidAmount),
+              dueAmount: safeNonNegNum(s.dueAmount),
+            },
+            [
+              'id', 'businessId', 'locationId', 'customerId', 'userId', 'invoiceNo',
+              'saleDate', 'status', 'paymentStatus', 'paymentMethod', 'items',
+              'discountAmount', 'taxAmount', 'totalAmount', 'paidAmount', 'dueAmount',
+              'notes', 'isExpress',
+            ]
+          )
+        );
+      await syncCollection('sales', syncableSales, 'Ventes & Factures POS');
+    }
+
+    if (canSync(['manage_expenses'])) {
+      const syncableExpenses = filterByTenant(state.expenses)
+        .filter((e) => canSyncLoc(e.locationId))
+        .map((e) =>
+          pickAllowedFields(
+            {
+              ...e,
+              businessId: sanitizeIdOrFallback(e.businessId, activeBizId),
+              locationId: sanitizeIdOrFallback(e.locationId, defaultLocId),
+              categoryId: sanitizeIdOrFallback(e.categoryId, 'exp-cat-1'),
+              referenceNo: String(e.referenceNo || e.id).slice(0, 128),
+              amount: safeNonNegNum(e.amount),
+            },
+            [
+              'id', 'businessId', 'locationId', 'categoryId', 'referenceNo',
+              'expenseDate', 'amount', 'paymentMethod', 'note', 'attachmentUrl',
+            ]
+          )
+        );
+      await syncCollection('expenses', syncableExpenses, 'Dépenses');
+
+      const syncableExpCats = filterByTenant(state.expenseCategories).map((ec) =>
+        pickAllowedFields(
+          {
+            ...ec,
+            businessId: sanitizeIdOrFallback(ec.businessId, activeBizId),
+            name: String(ec.name || 'Catégorie').slice(0, 200),
+            code: ec.code !== undefined && ec.code !== null ? String(ec.code).slice(0, 64) : undefined,
+          },
+          ['id', 'businessId', 'name', 'description', 'code', 'shortName', 'allowDecimal']
+        )
+      );
+      await syncCollection('expense_categories', syncableExpCats, 'Catégories de Dépenses');
+    }
+
+    if (canSync(['adjust_stock'])) {
+      const syncableAdj = filterByTenant(state.stockAdjustments)
+        .filter((a) => canSyncLoc(a.locationId))
+        .map((a) =>
+          pickAllowedFields(
+            {
+              ...a,
+              businessId: sanitizeIdOrFallback(a.businessId, activeBizId),
+              locationId: sanitizeIdOrFallback(a.locationId, defaultLocId),
+              referenceNo: String(a.referenceNo || a.id).slice(0, 128),
+              productId: sanitizeIdOrFallback(a.productId, 'prd-1'),
+              variationId: sanitizeOptId(a.variationId),
+              quantity: safeNonNegNum(a.quantity),
+            },
+            [
+              'id', 'businessId', 'locationId', 'referenceNo', 'date',
+              'type', 'productId', 'variationId', 'quantity', 'reason',
+            ]
+          )
+        );
+      await syncCollection('stock_adjustments', syncableAdj, 'Ajustements de stock');
+
+      const syncableTrf = filterByTenant(state.stockTransfers || [])
+        .filter((t) => canSyncLoc(t.fromLocationId) && t.fromLocationId !== t.toLocationId)
+        .map((t) =>
+          pickAllowedFields(
+            {
+              ...t,
+              businessId: sanitizeIdOrFallback(t.businessId, activeBizId),
+              referenceNo: String(t.referenceNo || t.id).slice(0, 128),
+              fromLocationId: sanitizeIdOrFallback(t.fromLocationId, defaultLocId),
+              toLocationId: sanitizeIdOrFallback(t.toLocationId, defaultLocId),
+              productId: sanitizeIdOrFallback(t.productId, 'prd-1'),
+              variationId: sanitizeOptId(t.variationId),
+              quantity: safeNonNegNum(t.quantity),
+            },
+            [
+              'id', 'businessId', 'referenceNo', 'date', 'fromLocationId',
+              'toLocationId', 'productId', 'variationId', 'quantity', 'status', 'notes', 'createdBy',
+            ]
+          )
+        );
+      await syncCollection('stock_transfers', syncableTrf, 'Transferts inter-magasins');
+
+      const syncableInv = filterByTenant(state.stockInventories || [])
+        .filter((inv) => canSyncLoc(inv.locationId))
+        .map((inv) =>
+          pickAllowedFields(
+            {
+              ...inv,
+              businessId: sanitizeIdOrFallback(inv.businessId, activeBizId),
+              locationId: sanitizeIdOrFallback(inv.locationId, defaultLocId),
+              referenceNo: String(inv.referenceNo || inv.id).slice(0, 128),
+              title: String(inv.title || inv.referenceNo || 'Inventaire').slice(0, 250),
+              totalTheoreticalQty:
+                inv.totalTheoreticalQty !== undefined ? safeNonNegNum(inv.totalTheoreticalQty) : undefined,
+              totalPhysicalQty:
+                inv.totalPhysicalQty !== undefined ? safeNonNegNum(inv.totalPhysicalQty) : undefined,
+              totalVarianceQty:
+                inv.totalVarianceQty !== undefined ? safeFiniteNum(inv.totalVarianceQty) : undefined,
+              totalVarianceCost:
+                inv.totalVarianceCost !== undefined ? safeFiniteNum(inv.totalVarianceCost) : undefined,
+              accuracyRate:
+                inv.accuracyRate !== undefined
+                  ? Math.min(100, Math.max(0, safeNonNegNum(inv.accuracyRate)))
+                  : undefined,
+            },
+            [
+              'id', 'businessId', 'locationId', 'referenceNo', 'title', 'type',
+              'categoryIds', 'status', 'startDate', 'completedDate', 'countedBy',
+              'supervisedBy', 'notes', 'isBlindCount', 'items',
+              'totalTheoreticalQty', 'totalPhysicalQty', 'totalVarianceQty',
+              'totalVarianceCost', 'accuracyRate',
+            ]
+          )
+        );
+      await syncCollection('stock_inventories', syncableInv, 'Inventaires physiques');
+    }
+
+    if (canSync(['manage_settings', 'view_reports', 'manage_businesses'])) {
+      const syncableLogs = filterByTenant(state.registerLogs || [])
+        .filter((r) => canSyncLoc(r.locationId))
+        .map((r) =>
+          pickAllowedFields(
+            {
+              ...r,
+              businessId: sanitizeIdOrFallback(r.businessId, activeBizId),
+              locationId: sanitizeIdOrFallback(r.locationId, defaultLocId),
+              userId: sanitizeIdOrFallback(r.userId, state.currentUserId || 'usr-1'),
+              openedAt: String(r.openedAt || new Date().toISOString()).slice(0, 64),
+              initialCash: safeNonNegNum(r.initialCash),
+              totalCashSales: safeNonNegNum(r.totalCashSales),
+              totalCardSales: safeNonNegNum(r.totalCardSales),
+              totalMobileSales: safeNonNegNum(r.totalMobileSales),
+              totalExpenses: safeNonNegNum(r.totalExpenses),
+              closingCashCalculated: safeNonNegNum(r.closingCashCalculated),
+              closingCashActual:
+                r.closingCashActual !== undefined ? safeNonNegNum(r.closingCashActual) : undefined,
+            },
+            [
+              'id', 'businessId', 'locationId', 'userId', 'openedAt', 'closedAt',
+              'initialCash', 'totalCashSales', 'totalCardSales', 'totalMobileSales',
+              'totalExpenses', 'closingCashCalculated', 'closingCashActual', 'notes', 'status',
+            ]
+          )
+        );
+      await syncCollection('register_logs', syncableLogs, 'Sessions de caisse');
+    }
+
+    if (canSync(['manage_products', 'print_barcodes', 'manage_settings'])) {
+      const syncableBarcode = filterByTenant(state.barcodeSettings || []).map((bs) =>
+        pickAllowedFields(
+          {
+            ...bs,
+            businessId: sanitizeIdOrFallback(bs.businessId, activeBizId),
+            name: String(bs.name || 'Modèle étiquette').slice(0, 120),
+          },
+          [
+            'id', 'businessId', 'name', 'paperWidthMm', 'paperHeightMm',
+            'labelsPerRow', 'showProductName', 'showPrice', 'showSku', 'showBusinessName',
+          ]
+        )
+      );
+      await syncCollection('barcode_settings', syncableBarcode, 'Paramètres Codes-Barres');
+    }
+
+    if (isRoot || (canSync(['manage_users']) && canSync(['manage_roles']))) {
+      await syncUserAccessDirectory(state, isRoot ? undefined : activeBizId).catch(() => {});
+    }
 
     if (onProgress) onProgress('Synchronisation complète réussie !');
     return { success: true, syncedEntities: totalSynced };
@@ -611,16 +1105,35 @@ export async function syncAllEntitiesToFirestore(
  */
 export async function getFirestoreCollectionsStats(state: ERPState): Promise<FirestoreEntityStats[]> {
   const isRoot = isCurrentFirebaseRootAdmin();
-  const activeBizId = state.currentBusinessId || state.businesses?.[0]?.id || 'biz-1';
+  let accessProfile: CloudUserAccessProfile | null = null;
+  if (!isRoot && auth.currentUser?.emailVerified) {
+    accessProfile = await fetchCurrentUserAccessProfile();
+  }
+
+  const activeBizId =
+    (!isRoot && accessProfile?.businessId) ||
+    state.currentBusinessId ||
+    state.businesses?.[0]?.id ||
+    'biz-1';
   const activeUser = (state.users || []).find((u) => u.id === state.currentUserId);
+  const rawLocIds =
+    !isRoot && accessProfile?.locationIds?.length
+      ? accessProfile.locationIds
+      : activeUser?.locationIds;
   const restrictedLocations =
     !isRoot &&
-    activeUser &&
-    Array.isArray(activeUser.locationIds) &&
-    activeUser.locationIds.length > 0 &&
-    !activeUser.locationIds.includes('all')
-      ? activeUser.locationIds.slice(0, 10)
+    Array.isArray(rawLocIds) &&
+    rawLocIds.length > 0 &&
+    !rawLocIds.includes('all')
+      ? rawLocIds.slice(0, 10)
       : null;
+
+  const allowedPerms = new Set(accessProfile?.permissions || []);
+  const canRead = (requiredPerms?: string[]): boolean => {
+    if (isRoot) return true;
+    if (!requiredPerms || requiredPerms.length === 0) return Boolean(accessProfile?.isActive);
+    return requiredPerms.some((p) => allowedPerms.has(p));
+  };
 
   const countTenant = <T extends { businessId?: string; id?: string }>(items: T[] = []): number => {
     if (isRoot) return items.length;
@@ -633,32 +1146,36 @@ export async function getFirestoreCollectionsStats(state: ERPState): Promise<Fir
     local: number;
     tenantField?: 'id' | 'businessId';
     locationScoped?: boolean;
+    requiredPerms?: string[];
   }[] = [
     { name: 'businesses', label: 'Entreprises', local: isRoot ? state.businesses.length : countTenant(state.businesses), tenantField: 'id' },
     { name: 'locations', label: 'Magasins & Dépôts', local: countTenant(state.locations), tenantField: 'businessId', locationScoped: true },
-    { name: 'users', label: 'Utilisateurs & Accès', local: countTenant(state.users), tenantField: 'businessId' },
+    { name: 'users', label: 'Utilisateurs & Accès', local: countTenant(state.users), tenantField: 'businessId', requiredPerms: ['manage_users'] },
     { name: 'roles', label: 'Rôles & Sécurité', local: isRoot ? state.roles.length : state.roles.filter((r) => r.businessId === activeBizId).length, tenantField: 'businessId' },
-    { name: 'contacts', label: 'Clients & Fournisseurs', local: countTenant(state.contacts), tenantField: 'businessId' },
-    { name: 'products', label: 'Produits & Stocks', local: countTenant(state.products), tenantField: 'businessId' },
-    { name: 'categories', label: 'Catégories Articles', local: countTenant(state.categories), tenantField: 'businessId' },
-    { name: 'sub_categories', label: 'Sous-Catégories', local: countTenant(state.subCategories || []), tenantField: 'businessId' },
-    { name: 'brands', label: 'Marques', local: countTenant(state.brands), tenantField: 'businessId' },
-    { name: 'units', label: 'Unités de mesure', local: countTenant(state.units), tenantField: 'businessId' },
-    { name: 'variation_templates', label: 'Modèles de Variantes', local: countTenant(state.variationTemplates || []), tenantField: 'businessId' },
-    { name: 'purchases', label: 'Achats & Réceptions', local: countTenant(state.purchases), tenantField: 'businessId', locationScoped: true },
-    { name: 'sales', label: 'Ventes & Tickets POS', local: countTenant(state.sales), tenantField: 'businessId', locationScoped: true },
-    { name: 'expenses', label: 'Dépenses & Charges', local: countTenant(state.expenses), tenantField: 'businessId', locationScoped: true },
-    { name: 'expense_categories', label: 'Catégories Dépenses', local: countTenant(state.expenseCategories), tenantField: 'businessId' },
-    { name: 'stock_adjustments', label: 'Ajustements & Pertes', local: countTenant(state.stockAdjustments), tenantField: 'businessId', locationScoped: true },
-    { name: 'stock_transfers', label: 'Transferts Inter-Magasins', local: countTenant(state.stockTransfers || []), tenantField: 'businessId' },
-    { name: 'stock_inventories', label: 'Inventaires Physiques', local: countTenant(state.stockInventories || []), tenantField: 'businessId', locationScoped: true },
-    { name: 'register_logs', label: 'Sessions de Caisse', local: countTenant(state.registerLogs || []), tenantField: 'businessId', locationScoped: true },
-    { name: 'barcode_settings', label: 'Paramètres Codes-Barres', local: countTenant(state.barcodeSettings || []), tenantField: 'businessId' },
+    { name: 'contacts', label: 'Clients & Fournisseurs', local: countTenant(state.contacts), tenantField: 'businessId', requiredPerms: ['view_contacts', 'manage_contacts', 'access_pos', 'view_sales', 'manage_sales', 'view_purchases', 'manage_purchases'] },
+    { name: 'products', label: 'Produits & Stocks', local: countTenant(state.products), tenantField: 'businessId', requiredPerms: ['view_products', 'manage_products', 'access_pos'] },
+    { name: 'categories', label: 'Catégories Articles', local: countTenant(state.categories), tenantField: 'businessId', requiredPerms: ['view_products', 'manage_products', 'access_pos'] },
+    { name: 'sub_categories', label: 'Sous-Catégories', local: countTenant(state.subCategories || []), tenantField: 'businessId', requiredPerms: ['view_products', 'manage_products', 'access_pos'] },
+    { name: 'brands', label: 'Marques', local: countTenant(state.brands), tenantField: 'businessId', requiredPerms: ['view_products', 'manage_products', 'access_pos'] },
+    { name: 'units', label: 'Unités de mesure', local: countTenant(state.units), tenantField: 'businessId', requiredPerms: ['view_products', 'manage_products', 'access_pos'] },
+    { name: 'variation_templates', label: 'Modèles de Variantes', local: countTenant(state.variationTemplates || []), tenantField: 'businessId', requiredPerms: ['view_products', 'manage_products', 'access_pos'] },
+    { name: 'purchases', label: 'Achats & Réceptions', local: countTenant(state.purchases), tenantField: 'businessId', locationScoped: true, requiredPerms: ['view_purchases', 'manage_purchases'] },
+    { name: 'sales', label: 'Ventes & Tickets POS', local: countTenant(state.sales), tenantField: 'businessId', locationScoped: true, requiredPerms: ['view_sales', 'manage_sales', 'access_pos'] },
+    { name: 'expenses', label: 'Dépenses & Charges', local: countTenant(state.expenses), tenantField: 'businessId', locationScoped: true, requiredPerms: ['view_expenses', 'manage_expenses'] },
+    { name: 'expense_categories', label: 'Catégories Dépenses', local: countTenant(state.expenseCategories), tenantField: 'businessId', requiredPerms: ['view_expenses', 'manage_expenses'] },
+    { name: 'stock_adjustments', label: 'Ajustements & Pertes', local: countTenant(state.stockAdjustments), tenantField: 'businessId', locationScoped: true, requiredPerms: ['view_products', 'adjust_stock'] },
+    { name: 'stock_transfers', label: 'Transferts Inter-Magasins', local: countTenant(state.stockTransfers || []), tenantField: 'businessId', requiredPerms: ['view_products', 'adjust_stock'] },
+    { name: 'stock_inventories', label: 'Inventaires Physiques', local: countTenant(state.stockInventories || []), tenantField: 'businessId', locationScoped: true, requiredPerms: ['view_products', 'adjust_stock'] },
+    { name: 'register_logs', label: 'Sessions de Caisse', local: countTenant(state.registerLogs || []), tenantField: 'businessId', locationScoped: true, requiredPerms: ['access_pos', 'view_reports', 'manage_settings'] },
+    { name: 'barcode_settings', label: 'Paramètres Codes-Barres', local: countTenant(state.barcodeSettings || []), tenantField: 'businessId', requiredPerms: ['view_products', 'manage_products', 'print_barcodes'] },
   ];
 
   const stats: FirestoreEntityStats[] = [];
 
   for (const item of collectionsToInspect) {
+    if (!canRead(item.requiredPerms)) {
+      continue;
+    }
     try {
       const colRef = collection(db, item.name);
       let snap;

@@ -40,7 +40,7 @@
         "invoiceLayout": { "type": "object" },
         "isDefault": { "type": "boolean" }
       },
-      "required": ["id", "businessId", "name", "code"]
+      "required": ["id", "businessId", "name"]
     },
     "User": {
       "title": "User",
@@ -114,7 +114,7 @@
         "currentBalance": { "type": "number" },
         "isDefaultWalkIn": { "type": "boolean" }
       },
-      "required": ["id", "businessId", "type", "name", "phone"]
+      "required": ["id", "businessId", "type", "name"]
     },
     "Product": {
       "title": "Product",
@@ -142,7 +142,7 @@
         "variations": { "type": "array" },
         "variationTemplateId": { "type": "string" }
       },
-      "required": ["id", "businessId", "name", "sku", "unitId", "sellingPrice"]
+      "required": ["id", "businessId", "name", "sku", "sellingPrice"]
     },
     "Brand": {
       "title": "Brand",

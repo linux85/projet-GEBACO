@@ -30,7 +30,12 @@ service cloud.firestore {
     function isRootAdmin() {
       return isSignedIn() && (
         request.auth.uid == 'wepPnaRsYuW3kHDuNBTQdjMZLNj1' ||
-        (isEmailVerified() && request.auth.token.email == 'jnoufe@gmail.com')
+        (
+          isEmailVerified() &&
+          'email' in request.auth.token &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() == 'jnoufe@gmail.com'
+        )
       );
     }
 
@@ -201,7 +206,7 @@ service cloud.firestore {
         isNonEmptyStr(data.name, 200) &&
         isNonEmptyStr(data.currencySymbol, 16) &&
         isNonEmptyStr(data.currencyCode, 16) &&
-        isOptStr(data, 'logo', 200000) &&
+        isOptStr(data, 'logo', 900000) &&
         isOptStr(data, 'currency', 16) &&
         isOptStr(data, 'timezone', 64) &&
         (!('financialYearStartMonth' in data) || data.financialYearStartMonth == null || (data.financialYearStartMonth is number && data.financialYearStartMonth >= 1 && data.financialYearStartMonth <= 12)) &&
@@ -215,7 +220,7 @@ service cloud.firestore {
     }
 
     function isValidLocation(data) {
-      return data.keys().hasAll(['id', 'businessId', 'name', 'code']) &&
+      return data.keys().hasAll(['id', 'businessId', 'name']) &&
         data.keys().hasOnly([
           'id', 'businessId', 'name', 'code', 'address', 'city',
           'country', 'phone', 'email', 'invoiceLayout', 'isDefault'
@@ -223,7 +228,7 @@ service cloud.firestore {
         isValidId(data.id) &&
         isValidId(data.businessId) &&
         isNonEmptyStr(data.name, 200) &&
-        isNonEmptyStr(data.code, 64) &&
+        isOptStr(data, 'code', 64) &&
         isOptStr(data, 'address', 300) &&
         isOptStr(data, 'city', 120) &&
         isOptStr(data, 'country', 120) &&
@@ -249,7 +254,7 @@ service cloud.firestore {
         isOptBool(data, 'hasPassword') &&
         isOptStr(data, 'passwordUpdatedAt', 64) &&
         isValidId(data.roleId) &&
-        (!('locationIds' in data) || (
+        (!('locationIds' in data) || data.locationIds == null || (
           data.locationIds is list &&
           data.locationIds.size() <= 100 &&
           (data.locationIds.size() == 0 || isValidId(data.locationIds[0]))
@@ -257,7 +262,7 @@ service cloud.firestore {
         isOptStr(data, 'phone', 40) &&
         isOptBool(data, 'isActive') &&
         (!('status' in data) || data.status == null || data.status in ['active', 'inactive']) &&
-        isOptStr(data, 'avatar', 200000) &&
+        isOptStr(data, 'avatar', 900000) &&
         isOptBool(data, 'twoFactorEnabled');
     }
 
@@ -273,7 +278,7 @@ service cloud.firestore {
     }
 
     function isValidContact(data) {
-      return data.keys().hasAll(['id', 'businessId', 'type', 'name', 'phone']) &&
+      return data.keys().hasAll(['id', 'businessId', 'type', 'name']) &&
         data.keys().hasOnly([
           'id', 'businessId', 'type', 'name', 'companyName', 'email', 'phone',
           'address', 'taxNumber', 'creditLimit', 'paymentTermsDays',
@@ -283,7 +288,7 @@ service cloud.firestore {
         isValidId(data.businessId) &&
         data.type in ['customer', 'supplier', 'both'] &&
         isNonEmptyStr(data.name, 200) &&
-        isStr(data.phone, 40) &&
+        isOptStr(data, 'phone', 40) &&
         isOptStr(data, 'companyName', 200) &&
         isOptStr(data, 'email', 254) &&
         isOptStr(data, 'address', 300) &&
@@ -295,7 +300,7 @@ service cloud.firestore {
     }
 
     function isValidProduct(data) {
-      return data.keys().hasAll(['id', 'businessId', 'name', 'sku', 'unitId', 'sellingPrice']) &&
+      return data.keys().hasAll(['id', 'businessId', 'name', 'sku', 'sellingPrice']) &&
         data.keys().hasOnly([
           'id', 'businessId', 'name', 'type', 'sku', 'barcode', 'brandId',
           'categoryId', 'subCategoryId', 'unitId', 'image', 'description',
@@ -311,13 +316,13 @@ service cloud.firestore {
         isOptIdOrEmpty(data, 'brandId') &&
         isOptIdOrEmpty(data, 'categoryId') &&
         isOptIdOrEmpty(data, 'subCategoryId') &&
-        isValidId(data.unitId) &&
-        isOptStr(data, 'image', 200000) &&
+        isOptIdOrEmpty(data, 'unitId') &&
+        isOptStr(data, 'image', 900000) &&
         isOptStr(data, 'description', 2000) &&
         isOptNonNegNum(data, 'alertQuantity') &&
         (!('taxRate' in data) || data.taxRate == null || (data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 100)) &&
         isOptNonNegNum(data, 'purchasePrice') &&
-        (!('profitMargin' in data) || data.profitMargin == null || (data.profitMargin is number && data.profitMargin >= -100 && data.profitMargin <= 10000)) &&
+        (!('profitMargin' in data) || data.profitMargin == null || (data.profitMargin is number && data.profitMargin >= -100 && data.profitMargin <= 1000000)) &&
         isNonNegNum(data.sellingPrice) &&
         (!('locationStock' in data) || data.locationStock == null || data.locationStock is map) &&
         (!('variations' in data) || data.variations == null || (data.variations is list && data.variations.size() <= 200)) &&
@@ -373,7 +378,7 @@ service cloud.firestore {
         isOptStr(data, 'paymentDueDate', 64) &&
         (!('status' in data) || data.status == null || data.status in ['received', 'pending', 'ordered']) &&
         (!('paymentStatus' in data) || data.paymentStatus == null || data.paymentStatus in ['paid', 'due', 'partial']) &&
-        (!('items' in data) || (data.items is list && data.items.size() <= 500)) &&
+        (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 500)) &&
         isOptNonNegNum(data, 'discountAmount') &&
         isOptNonNegNum(data, 'taxAmount') &&
         isNonNegNum(data.totalAmount) &&
@@ -400,7 +405,7 @@ service cloud.firestore {
         (!('status' in data) || data.status == null || data.status in ['final', 'draft', 'quotation']) &&
         (!('paymentStatus' in data) || data.paymentStatus == null || data.paymentStatus in ['paid', 'due', 'partial']) &&
         (!('paymentMethod' in data) || data.paymentMethod == null || isValidPaymentMethod(data.paymentMethod)) &&
-        (!('items' in data) || (data.items is list && data.items.size() <= 500)) &&
+        (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 500)) &&
         isOptNonNegNum(data, 'discountAmount') &&
         isOptNonNegNum(data, 'taxAmount') &&
         isNonNegNum(data.totalAmount) &&
@@ -422,10 +427,10 @@ service cloud.firestore {
         isValidId(data.categoryId) &&
         isNonEmptyStr(data.referenceNo, 128) &&
         isOptStr(data, 'expenseDate', 64) &&
-        isPosNum(data.amount) &&
+        isNonNegNum(data.amount) &&
         (!('paymentMethod' in data) || data.paymentMethod == null || isValidPaymentMethod(data.paymentMethod)) &&
         isOptStr(data, 'note', 2000) &&
-        isOptStr(data, 'attachmentUrl', 200000);
+        isOptStr(data, 'attachmentUrl', 900000);
     }
 
     function isValidStockAdjustment(data) {
@@ -442,7 +447,7 @@ service cloud.firestore {
         (!('type' in data) || data.type == null || data.type in ['loss', 'damage', 'expired', 'theft', 'correction_add', 'correction_sub']) &&
         isValidId(data.productId) &&
         isOptIdOrEmpty(data, 'variationId') &&
-        isPosNum(data.quantity) &&
+        isNonNegNum(data.quantity) &&
         isOptStr(data, 'reason', 1000);
     }
 
@@ -461,7 +466,7 @@ service cloud.firestore {
         data.fromLocationId != data.toLocationId &&
         isValidId(data.productId) &&
         isOptIdOrEmpty(data, 'variationId') &&
-        isPosNum(data.quantity) &&
+        isNonNegNum(data.quantity) &&
         (!('status' in data) || data.status == null || data.status in ['completed', 'pending', 'cancelled', 'in_transit']) &&
         isOptStr(data, 'notes', 1000) &&
         isOptStr(data, 'createdBy', 128);
@@ -490,7 +495,7 @@ service cloud.firestore {
         isOptStr(data, 'supervisedBy', 128) &&
         isOptStr(data, 'notes', 2000) &&
         isOptBool(data, 'isBlindCount') &&
-        (!('items' in data) || (data.items is list && data.items.size() <= 1000)) &&
+        (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 10000)) &&
         isOptNonNegNum(data, 'totalTheoreticalQty') &&
         isOptNonNegNum(data, 'totalPhysicalQty') &&
         isOptNum(data, 'totalVarianceQty') &&
@@ -589,11 +594,13 @@ service cloud.firestore {
         );
       allow update: if isValidId(firebaseUid) &&
         isValidUserAccess(incoming()) &&
-        incoming().uid == existing().uid &&
+        incoming().uid == firebaseUid &&
+        (!('uid' in existing()) || incoming().uid == existing().uid) &&
         (
           isRootAdmin() ||
           (
             request.auth.uid != firebaseUid &&
+            'businessId' in existing() &&
             incoming().businessId == existing().businessId &&
             hasTenantPerm(existing().businessId, 'manage_users') &&
             hasTenantPerm(existing().businessId, 'manage_roles') &&
@@ -607,7 +614,7 @@ service cloud.firestore {
         );
       allow delete: if isValidId(firebaseUid) && (
         isRootAdmin() ||
-        (request.auth.uid != firebaseUid && hasTenantPerm(existing().businessId, 'manage_users'))
+        (request.auth.uid != firebaseUid && 'businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_users'))
       );
     }
 
@@ -636,22 +643,26 @@ service cloud.firestore {
           ])
         )
       );
-      allow update: if isValidId(stateId) && isValidERPState(incoming()) && incoming().id == existing().id && (
-        (stateId == 'master_erp_state' && isRootAdmin()) ||
+      allow update: if isValidId(stateId) &&
+        isValidERPState(incoming()) &&
+        incoming().id == stateId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
         (
-          stateId != 'master_erp_state' &&
-          incoming().businessId == existing().businessId &&
-          incoming().businessId == stateId &&
-          hasAnyTenantPerm(stateId, [
-            'manage_businesses', 'manage_settings', 'manage_products',
-            'manage_purchases', 'manage_sales', 'adjust_stock',
-            'manage_expenses', 'manage_contacts', 'access_pos'
-          ])
-        )
-      );
+          (stateId == 'master_erp_state' && isRootAdmin()) ||
+          (
+            stateId != 'master_erp_state' &&
+            incoming().businessId == stateId &&
+            (!('businessId' in existing()) || incoming().businessId == existing().businessId) &&
+            hasAnyTenantPerm(stateId, [
+              'manage_businesses', 'manage_settings', 'manage_products',
+              'manage_purchases', 'manage_sales', 'adjust_stock',
+              'manage_expenses', 'manage_contacts', 'access_pos'
+            ])
+          )
+        );
       allow delete: if isValidId(stateId) && (
         isRootAdmin() ||
-        (stateId != 'master_erp_state' && hasTenantPerm(existing().businessId, 'manage_businesses'))
+        (stateId != 'master_erp_state' && 'businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_businesses'))
       );
     }
 
@@ -659,17 +670,21 @@ service cloud.firestore {
     match /businesses/{businessId} {
       allow get: if isValidId(businessId) && (isAdmin() || isActiveAccessMember(businessId));
       allow list: if isRootAdmin() || (isActiveMember() && resource.data.id == accessDoc().businessId);
-      allow create: if isAdmin() && isValidId(businessId) && isValidBusiness(incoming()) && incoming().id == businessId;
+      allow create: if isValidId(businessId) &&
+        isValidBusiness(incoming()) &&
+        incoming().id == businessId &&
+        (isAdmin() || hasTenantPerm(businessId, 'manage_businesses'));
       allow update: if isValidId(businessId) &&
         isValidBusiness(incoming()) &&
-        incoming().id == existing().id &&
+        incoming().id == businessId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
         hasTenantPerm(businessId, 'manage_businesses');
       allow delete: if isAdmin() && isValidId(businessId);
     }
 
     // Locations / Stores (tenant + store isolation)
     match /locations/{locationId} {
-      allow get: if isValidId(locationId) && resource != null && (isAdmin() || canAccessLocation(existing().businessId, locationId));
+      allow get: if isValidId(locationId) && resource != null && (isAdmin() || ('businessId' in existing() && canAccessLocation(existing().businessId, locationId)));
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         resource.data.businessId == accessDoc().businessId &&
@@ -681,10 +696,13 @@ service cloud.firestore {
         hasTenantPerm(incoming().businessId, 'manage_locations');
       allow update: if isValidId(locationId) &&
         isValidLocation(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        hasTenantPerm(existing().businessId, 'manage_locations');
-      allow delete: if isValidId(locationId) && hasTenantPerm(existing().businessId, 'manage_locations');
+        incoming().id == locationId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
+        (
+          isAdmin() ||
+          ('businessId' in existing() && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_locations'))
+        );
+      allow delete: if isValidId(locationId) && (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_locations')));
     }
 
     // Users (tenant-isolated, anti-privilege-escalation, no passwordHash allowed)
@@ -692,7 +710,7 @@ service cloud.firestore {
       allow get: if isValidId(userId) && resource != null && (
         isAdmin() ||
         (isEmailVerified() && ('firebaseUid' in existing()) && existing().firebaseUid == request.auth.uid) ||
-        hasTenantPerm(existing().businessId, 'manage_users')
+        ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_users'))
       );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
@@ -706,22 +724,29 @@ service cloud.firestore {
         (incoming().roleId != 'role-admin' || isAdmin() || hasTenantPerm(incoming().businessId, 'manage_roles'));
       allow update: if isValidId(userId) &&
         isValidUser(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
+        incoming().id == userId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
         (
+          isAdmin() ||
           (
-            hasTenantPerm(existing().businessId, 'manage_users') &&
-            (incoming().roleId == existing().roleId || isAdmin() || hasTenantPerm(existing().businessId, 'manage_roles'))
-          ) ||
-          (
-            isEmailVerified() &&
-            ('firebaseUid' in existing()) &&
-            existing().firebaseUid == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'avatar'])
+            'businessId' in existing() &&
+            incoming().businessId == existing().businessId &&
+            (
+              (
+                hasTenantPerm(existing().businessId, 'manage_users') &&
+                (incoming().roleId == existing().roleId || hasTenantPerm(existing().businessId, 'manage_roles'))
+              ) ||
+              (
+                isEmailVerified() &&
+                ('firebaseUid' in existing()) &&
+                existing().firebaseUid == request.auth.uid &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'avatar'])
+              )
+            )
           )
         );
       allow delete: if isValidId(userId) &&
-        hasTenantPerm(existing().businessId, 'manage_users') &&
+        (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_users'))) &&
         (!('firebaseUid' in existing()) || existing().firebaseUid != request.auth.uid);
     }
 
@@ -745,18 +770,22 @@ service cloud.firestore {
           hasTenantPerm(incoming().businessId, 'manage_roles')
         )
       );
-      allow update: if isValidId(roleId) && isValidRole(incoming()) && incoming().id == existing().id && (
-        isAdmin() ||
+      allow update: if isValidId(roleId) &&
+        isValidRole(incoming()) &&
+        incoming().id == roleId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
         (
-          'businessId' in existing() &&
-          existing().businessId != null &&
-          existing().businessId != '' &&
-          incoming().businessId == existing().businessId &&
-          existing().isPredefined != true &&
-          incoming().isPredefined != true &&
-          hasTenantPerm(existing().businessId, 'manage_roles')
-        )
-      );
+          isAdmin() ||
+          (
+            'businessId' in existing() &&
+            existing().businessId != null &&
+            existing().businessId != '' &&
+            incoming().businessId == existing().businessId &&
+            existing().isPredefined != true &&
+            incoming().isPredefined != true &&
+            hasTenantPerm(existing().businessId, 'manage_roles')
+          )
+        );
       allow delete: if isValidId(roleId) && (
         isAdmin() ||
         (
@@ -771,8 +800,10 @@ service cloud.firestore {
 
     // Contacts (Customers & Suppliers - Tenant + RBAC protected)
     match /contacts/{contactId} {
-      allow get: if isValidId(contactId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_contacts', 'manage_contacts', 'access_pos', 'view_sales', 'manage_sales', 'view_purchases', 'manage_purchases']);
+      allow get: if isValidId(contactId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_contacts', 'manage_contacts', 'access_pos', 'view_sales', 'manage_sales', 'view_purchases', 'manage_purchases']))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_contacts', 'manage_contacts', 'access_pos', 'view_sales', 'manage_sales', 'view_purchases', 'manage_purchases']) &&
@@ -784,18 +815,28 @@ service cloud.firestore {
         hasTenantPerm(incoming().businessId, 'manage_contacts');
       allow update: if isValidId(contactId) &&
         isValidContact(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        hasTenantPerm(existing().businessId, 'manage_contacts');
-      allow delete: if isValidId(contactId) &&
-        hasTenantPerm(existing().businessId, 'manage_contacts') &&
-        hasAnyTenantPerm(existing().businessId, ['manage_businesses', 'manage_settings']);
+        incoming().id == contactId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
+        (
+          isAdmin() ||
+          ('businessId' in existing() && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_contacts'))
+        );
+      allow delete: if isValidId(contactId) && (
+        isAdmin() ||
+        (
+          'businessId' in existing() &&
+          hasTenantPerm(existing().businessId, 'manage_contacts') &&
+          hasAnyTenantPerm(existing().businessId, ['manage_businesses', 'manage_settings'])
+        )
+      );
     }
 
     // Products (Catalog & Prices - Cashiers restricted to read-only)
     match /products/{productId} {
-      allow get: if isValidId(productId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']);
+      allow get: if isValidId(productId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_products', 'manage_products', 'access_pos']) &&
@@ -807,84 +848,115 @@ service cloud.firestore {
         hasTenantPerm(incoming().businessId, 'manage_products');
       allow update: if isValidId(productId) &&
         isValidProduct(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        hasTenantPerm(existing().businessId, 'manage_products');
-      allow delete: if isValidId(productId) &&
-        hasTenantPerm(existing().businessId, 'manage_products');
+        incoming().id == productId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
+        (
+          isAdmin() ||
+          ('businessId' in existing() && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_products'))
+        );
+      allow delete: if isValidId(productId) && (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_products')));
     }
 
     // Brands, Categories, SubCategories, Units, VariationTemplates
     match /brands/{brandId} {
-      allow get: if isValidId(brandId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']);
+      allow get: if isValidId(brandId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_products', 'manage_products', 'access_pos']) &&
         resource.data.businessId == accessDoc().businessId
       );
       allow create: if isValidId(brandId) && isValidCatalogLookup(incoming()) && incoming().id == brandId && hasTenantPerm(incoming().businessId, 'manage_products');
-      allow update: if isValidId(brandId) && isValidCatalogLookup(incoming()) && incoming().id == existing().id && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_products');
-      allow delete: if isValidId(brandId) && hasTenantPerm(existing().businessId, 'manage_products');
+      allow update: if isValidId(brandId) && isValidCatalogLookup(incoming()) && incoming().id == brandId && (!('id' in existing()) || incoming().id == existing().id) && (
+        isAdmin() ||
+        ('businessId' in existing() && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_products'))
+      );
+      allow delete: if isValidId(brandId) && (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_products')));
     }
 
     match /categories/{categoryId} {
-      allow get: if isValidId(categoryId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']);
+      allow get: if isValidId(categoryId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_products', 'manage_products', 'access_pos']) &&
         resource.data.businessId == accessDoc().businessId
       );
       allow create: if isValidId(categoryId) && isValidCatalogLookup(incoming()) && incoming().id == categoryId && hasTenantPerm(incoming().businessId, 'manage_products');
-      allow update: if isValidId(categoryId) && isValidCatalogLookup(incoming()) && incoming().id == existing().id && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_products');
-      allow delete: if isValidId(categoryId) && hasTenantPerm(existing().businessId, 'manage_products');
+      allow update: if isValidId(categoryId) && isValidCatalogLookup(incoming()) && incoming().id == categoryId && (!('id' in existing()) || incoming().id == existing().id) && (
+        isAdmin() ||
+        ('businessId' in existing() && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_products'))
+      );
+      allow delete: if isValidId(categoryId) && (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_products')));
     }
 
     match /sub_categories/{subCategoryId} {
-      allow get: if isValidId(subCategoryId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']);
+      allow get: if isValidId(subCategoryId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_products', 'manage_products', 'access_pos']) &&
         resource.data.businessId == accessDoc().businessId
       );
       allow create: if isValidId(subCategoryId) && isValidSubCategory(incoming()) && incoming().id == subCategoryId && hasTenantPerm(incoming().businessId, 'manage_products');
-      allow update: if isValidId(subCategoryId) && isValidSubCategory(incoming()) && incoming().id == existing().id && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_products');
-      allow delete: if isValidId(subCategoryId) && hasTenantPerm(existing().businessId, 'manage_products');
+      allow update: if isValidId(subCategoryId) && isValidSubCategory(incoming()) && incoming().id == subCategoryId && (!('id' in existing()) || incoming().id == existing().id) && (
+        isAdmin() ||
+        (
+          (!('businessId' in existing()) || incoming().businessId == existing().businessId) &&
+          hasTenantPerm(incoming().businessId, 'manage_products')
+        )
+      );
+      allow delete: if isValidId(subCategoryId) && (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_products')));
     }
 
     match /units/{unitId} {
-      allow get: if isValidId(unitId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']);
+      allow get: if isValidId(unitId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_products', 'manage_products', 'access_pos']) &&
         resource.data.businessId == accessDoc().businessId
       );
       allow create: if isValidId(unitId) && isValidCatalogLookup(incoming()) && incoming().id == unitId && hasTenantPerm(incoming().businessId, 'manage_products');
-      allow update: if isValidId(unitId) && isValidCatalogLookup(incoming()) && incoming().id == existing().id && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_products');
-      allow delete: if isValidId(unitId) && hasTenantPerm(existing().businessId, 'manage_products');
+      allow update: if isValidId(unitId) && isValidCatalogLookup(incoming()) && incoming().id == unitId && (!('id' in existing()) || incoming().id == existing().id) && (
+        isAdmin() ||
+        ('businessId' in existing() && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_products'))
+      );
+      allow delete: if isValidId(unitId) && (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_products')));
     }
 
     match /variation_templates/{templateId} {
-      allow get: if isValidId(templateId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']);
+      allow get: if isValidId(templateId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'access_pos']))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_products', 'manage_products', 'access_pos']) &&
         resource.data.businessId == accessDoc().businessId
       );
       allow create: if isValidId(templateId) && isValidVariationTemplate(incoming()) && incoming().id == templateId && hasTenantPerm(incoming().businessId, 'manage_products');
-      allow update: if isValidId(templateId) && isValidVariationTemplate(incoming()) && incoming().id == existing().id && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_products');
-      allow delete: if isValidId(templateId) && hasTenantPerm(existing().businessId, 'manage_products');
+      allow update: if isValidId(templateId) && isValidVariationTemplate(incoming()) && incoming().id == templateId && (!('id' in existing()) || incoming().id == existing().id) && (
+        isAdmin() ||
+        ('businessId' in existing() && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_products'))
+      );
+      allow delete: if isValidId(templateId) && (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_products')));
     }
 
     // Purchases (Tenant + Location + RBAC)
     match /purchases/{purchaseId} {
-      allow get: if isValidId(purchaseId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_purchases', 'manage_purchases']) &&
-        canAccessLocation(existing().businessId, existing().locationId);
+      allow get: if isValidId(purchaseId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && 'locationId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_purchases', 'manage_purchases']) && canAccessLocation(existing().businessId, existing().locationId))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_purchases', 'manage_purchases']) &&
@@ -898,21 +970,31 @@ service cloud.firestore {
         canAccessLocation(incoming().businessId, incoming().locationId);
       allow update: if isValidId(purchaseId) &&
         isValidPurchase(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        hasTenantPerm(existing().businessId, 'manage_purchases') &&
-        canAccessLocation(existing().businessId, existing().locationId) &&
-        canAccessLocation(incoming().businessId, incoming().locationId);
-      allow delete: if isValidId(purchaseId) &&
-        hasTenantPerm(existing().businessId, 'manage_purchases') &&
-        canAccessLocation(existing().businessId, existing().locationId);
+        incoming().id == purchaseId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
+        (
+          isAdmin() ||
+          (
+            'businessId' in existing() &&
+            'locationId' in existing() &&
+            incoming().businessId == existing().businessId &&
+            hasTenantPerm(existing().businessId, 'manage_purchases') &&
+            canAccessLocation(existing().businessId, existing().locationId) &&
+            canAccessLocation(incoming().businessId, incoming().locationId)
+          )
+        );
+      allow delete: if isValidId(purchaseId) && (
+        isAdmin() ||
+        ('businessId' in existing() && 'locationId' in existing() && hasTenantPerm(existing().businessId, 'manage_purchases') && canAccessLocation(existing().businessId, existing().locationId))
+      );
     }
 
     // Sales & POS Invoices (Tenant + Location + RBAC; delete blocked for simple cashiers)
     match /sales/{saleId} {
-      allow get: if isValidId(saleId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_sales', 'manage_sales', 'access_pos']) &&
-        canAccessLocation(existing().businessId, existing().locationId);
+      allow get: if isValidId(saleId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && 'locationId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_sales', 'manage_sales', 'access_pos']) && canAccessLocation(existing().businessId, existing().locationId))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_sales', 'manage_sales', 'access_pos']) &&
@@ -926,14 +1008,24 @@ service cloud.firestore {
         canAccessLocation(incoming().businessId, incoming().locationId);
       allow update: if isValidId(saleId) &&
         isValidSale(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        hasTenantPerm(existing().businessId, 'manage_sales') &&
-        canAccessLocation(existing().businessId, existing().locationId) &&
-        canAccessLocation(incoming().businessId, incoming().locationId);
+        incoming().id == saleId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
+        (
+          isAdmin() ||
+          (
+            'businessId' in existing() &&
+            'locationId' in existing() &&
+            incoming().businessId == existing().businessId &&
+            hasTenantPerm(existing().businessId, 'manage_sales') &&
+            canAccessLocation(existing().businessId, existing().locationId) &&
+            canAccessLocation(incoming().businessId, incoming().locationId)
+          )
+        );
       allow delete: if isValidId(saleId) && (
         isAdmin() ||
         (
+          'businessId' in existing() &&
+          'locationId' in existing() &&
           hasTenantPerm(existing().businessId, 'manage_sales') &&
           hasAnyTenantPerm(existing().businessId, ['manage_businesses', 'manage_settings']) &&
           canAccessLocation(existing().businessId, existing().locationId)
@@ -943,9 +1035,10 @@ service cloud.firestore {
 
     // Expenses & Expense Categories (Tenant + Location + RBAC)
     match /expenses/{expenseId} {
-      allow get: if isValidId(expenseId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_expenses', 'manage_expenses']) &&
-        canAccessLocation(existing().businessId, existing().locationId);
+      allow get: if isValidId(expenseId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && 'locationId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_expenses', 'manage_expenses']) && canAccessLocation(existing().businessId, existing().locationId))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_expenses', 'manage_expenses']) &&
@@ -959,34 +1052,49 @@ service cloud.firestore {
         canAccessLocation(incoming().businessId, incoming().locationId);
       allow update: if isValidId(expenseId) &&
         isValidExpense(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        hasTenantPerm(existing().businessId, 'manage_expenses') &&
-        canAccessLocation(existing().businessId, existing().locationId) &&
-        canAccessLocation(incoming().businessId, incoming().locationId);
-      allow delete: if isValidId(expenseId) &&
-        hasTenantPerm(existing().businessId, 'manage_expenses') &&
-        canAccessLocation(existing().businessId, existing().locationId);
+        incoming().id == expenseId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
+        (
+          isAdmin() ||
+          (
+            'businessId' in existing() &&
+            'locationId' in existing() &&
+            incoming().businessId == existing().businessId &&
+            hasTenantPerm(existing().businessId, 'manage_expenses') &&
+            canAccessLocation(existing().businessId, existing().locationId) &&
+            canAccessLocation(incoming().businessId, incoming().locationId)
+          )
+        );
+      allow delete: if isValidId(expenseId) && (
+        isAdmin() ||
+        ('businessId' in existing() && 'locationId' in existing() && hasTenantPerm(existing().businessId, 'manage_expenses') && canAccessLocation(existing().businessId, existing().locationId))
+      );
     }
 
     match /expense_categories/{categoryId} {
-      allow get: if isValidId(categoryId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_expenses', 'manage_expenses']);
+      allow get: if isValidId(categoryId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_expenses', 'manage_expenses']))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_expenses', 'manage_expenses']) &&
         resource.data.businessId == accessDoc().businessId
       );
       allow create: if isValidId(categoryId) && isValidCatalogLookup(incoming()) && incoming().id == categoryId && hasTenantPerm(incoming().businessId, 'manage_expenses');
-      allow update: if isValidId(categoryId) && isValidCatalogLookup(incoming()) && incoming().id == existing().id && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_expenses');
-      allow delete: if isValidId(categoryId) && hasTenantPerm(existing().businessId, 'manage_expenses');
+      allow update: if isValidId(categoryId) && isValidCatalogLookup(incoming()) && incoming().id == categoryId && (!('id' in existing()) || incoming().id == existing().id) && (
+        isAdmin() ||
+        ('businessId' in existing() && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_expenses'))
+      );
+      allow delete: if isValidId(categoryId) && (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_expenses')));
     }
 
     // Stock Adjustments, Transfers, Inventories (Tenant + Location + RBAC)
     match /stock_adjustments/{adjustmentId} {
-      allow get: if isValidId(adjustmentId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_products', 'adjust_stock']) &&
-        canAccessLocation(existing().businessId, existing().locationId);
+      allow get: if isValidId(adjustmentId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && 'locationId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_products', 'adjust_stock']) && canAccessLocation(existing().businessId, existing().locationId))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_products', 'adjust_stock']) &&
@@ -1000,20 +1108,30 @@ service cloud.firestore {
         canAccessLocation(incoming().businessId, incoming().locationId);
       allow update: if isValidId(adjustmentId) &&
         isValidStockAdjustment(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        hasTenantPerm(existing().businessId, 'adjust_stock') &&
-        canAccessLocation(existing().businessId, existing().locationId) &&
-        canAccessLocation(incoming().businessId, incoming().locationId);
-      allow delete: if isValidId(adjustmentId) &&
-        hasTenantPerm(existing().businessId, 'adjust_stock') &&
-        canAccessLocation(existing().businessId, existing().locationId);
+        incoming().id == adjustmentId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
+        (
+          isAdmin() ||
+          (
+            'businessId' in existing() &&
+            'locationId' in existing() &&
+            incoming().businessId == existing().businessId &&
+            hasTenantPerm(existing().businessId, 'adjust_stock') &&
+            canAccessLocation(existing().businessId, existing().locationId) &&
+            canAccessLocation(incoming().businessId, incoming().locationId)
+          )
+        );
+      allow delete: if isValidId(adjustmentId) && (
+        isAdmin() ||
+        ('businessId' in existing() && 'locationId' in existing() && hasTenantPerm(existing().businessId, 'adjust_stock') && canAccessLocation(existing().businessId, existing().locationId))
+      );
     }
 
     match /stock_transfers/{transferId} {
-      allow get: if isValidId(transferId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_products', 'adjust_stock']) &&
-        (canAccessLocation(existing().businessId, existing().fromLocationId) || canAccessLocation(existing().businessId, existing().toLocationId));
+      allow get: if isValidId(transferId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && 'fromLocationId' in existing() && 'toLocationId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_products', 'adjust_stock']) && (canAccessLocation(existing().businessId, existing().fromLocationId) || canAccessLocation(existing().businessId, existing().toLocationId)))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_products', 'adjust_stock']) &&
@@ -1026,19 +1144,29 @@ service cloud.firestore {
         canAccessLocation(incoming().businessId, incoming().fromLocationId);
       allow update: if isValidId(transferId) &&
         isValidStockTransfer(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        hasTenantPerm(existing().businessId, 'adjust_stock') &&
-        canAccessLocation(existing().businessId, existing().fromLocationId);
-      allow delete: if isValidId(transferId) &&
-        hasTenantPerm(existing().businessId, 'adjust_stock') &&
-        canAccessLocation(existing().businessId, existing().fromLocationId);
+        incoming().id == transferId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
+        (
+          isAdmin() ||
+          (
+            'businessId' in existing() &&
+            'fromLocationId' in existing() &&
+            incoming().businessId == existing().businessId &&
+            hasTenantPerm(existing().businessId, 'adjust_stock') &&
+            canAccessLocation(existing().businessId, existing().fromLocationId)
+          )
+        );
+      allow delete: if isValidId(transferId) && (
+        isAdmin() ||
+        ('businessId' in existing() && 'fromLocationId' in existing() && hasTenantPerm(existing().businessId, 'adjust_stock') && canAccessLocation(existing().businessId, existing().fromLocationId))
+      );
     }
 
     match /stock_inventories/{inventoryId} {
-      allow get: if isValidId(inventoryId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_products', 'adjust_stock']) &&
-        canAccessLocation(existing().businessId, existing().locationId);
+      allow get: if isValidId(inventoryId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && 'locationId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_products', 'adjust_stock']) && canAccessLocation(existing().businessId, existing().locationId))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_products', 'adjust_stock']) &&
@@ -1052,21 +1180,31 @@ service cloud.firestore {
         canAccessLocation(incoming().businessId, incoming().locationId);
       allow update: if isValidId(inventoryId) &&
         isValidStockInventory(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        hasTenantPerm(existing().businessId, 'adjust_stock') &&
-        canAccessLocation(existing().businessId, existing().locationId) &&
-        canAccessLocation(incoming().businessId, incoming().locationId);
-      allow delete: if isValidId(inventoryId) &&
-        hasTenantPerm(existing().businessId, 'adjust_stock') &&
-        canAccessLocation(existing().businessId, existing().locationId);
+        incoming().id == inventoryId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
+        (
+          isAdmin() ||
+          (
+            'businessId' in existing() &&
+            'locationId' in existing() &&
+            incoming().businessId == existing().businessId &&
+            hasTenantPerm(existing().businessId, 'adjust_stock') &&
+            canAccessLocation(existing().businessId, existing().locationId) &&
+            canAccessLocation(incoming().businessId, incoming().locationId)
+          )
+        );
+      allow delete: if isValidId(inventoryId) && (
+        isAdmin() ||
+        ('businessId' in existing() && 'locationId' in existing() && hasTenantPerm(existing().businessId, 'adjust_stock') && canAccessLocation(existing().businessId, existing().locationId))
+      );
     }
 
     // POS Cash Register Logs (Clôture de caisse réservée aux profils autorisés)
     match /register_logs/{logId} {
-      allow get: if isValidId(logId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['access_pos', 'view_reports', 'manage_settings']) &&
-        canAccessLocation(existing().businessId, existing().locationId);
+      allow get: if isValidId(logId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && 'locationId' in existing() && hasAnyTenantPerm(existing().businessId, ['access_pos', 'view_reports', 'manage_settings']) && canAccessLocation(existing().businessId, existing().locationId))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['access_pos', 'view_reports', 'manage_settings']) &&
@@ -1081,32 +1219,42 @@ service cloud.firestore {
         (isAdmin() || (incoming().userId == accessDoc().userId && incoming().status == 'open'));
       allow update: if isValidId(logId) &&
         isValidRegisterLog(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        canAccessLocation(existing().businessId, existing().locationId) &&
+        incoming().id == logId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
         (
-          hasAnyTenantPerm(existing().businessId, ['manage_settings', 'view_reports', 'manage_businesses']) ||
+          isAdmin() ||
           (
-            hasTenantPerm(existing().businessId, 'access_pos') &&
-            existing().status == 'open' &&
-            incoming().status == 'open' &&
-            incoming().userId == existing().userId &&
-            incoming().userId == accessDoc().userId &&
-            incoming().initialCash == existing().initialCash &&
-            !('closingCashActual' in incoming().diff(existing()).affectedKeys()) &&
-            !('closedAt' in incoming().diff(existing()).affectedKeys())
+            'businessId' in existing() &&
+            'locationId' in existing() &&
+            incoming().businessId == existing().businessId &&
+            canAccessLocation(existing().businessId, existing().locationId) &&
+            (
+              hasAnyTenantPerm(existing().businessId, ['manage_settings', 'view_reports', 'manage_businesses']) ||
+              (
+                hasTenantPerm(existing().businessId, 'access_pos') &&
+                existing().status == 'open' &&
+                incoming().status == 'open' &&
+                incoming().userId == existing().userId &&
+                incoming().userId == accessDoc().userId &&
+                incoming().initialCash == existing().initialCash &&
+                !('closingCashActual' in incoming().diff(existing()).affectedKeys()) &&
+                !('closedAt' in incoming().diff(existing()).affectedKeys())
+              )
+            )
           )
         );
       allow delete: if isValidId(logId) && (
         isAdmin() ||
-        hasTenantPerm(existing().businessId, 'manage_businesses')
+        ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_businesses'))
       );
     }
 
     // Barcode Settings
     match /barcode_settings/{settingId} {
-      allow get: if isValidId(settingId) && resource != null &&
-        hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'print_barcodes']);
+      allow get: if isValidId(settingId) && resource != null && (
+        isAdmin() ||
+        ('businessId' in existing() && hasAnyTenantPerm(existing().businessId, ['view_products', 'manage_products', 'print_barcodes']))
+      );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
         accessDoc().permissions.hasAny(['view_products', 'manage_products', 'print_barcodes']) &&
@@ -1118,11 +1266,16 @@ service cloud.firestore {
         hasAnyTenantPerm(incoming().businessId, ['manage_products', 'print_barcodes', 'manage_settings']);
       allow update: if isValidId(settingId) &&
         isValidBarcodeSetting(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().businessId == existing().businessId &&
-        hasAnyTenantPerm(existing().businessId, ['manage_products', 'print_barcodes', 'manage_settings']);
-      allow delete: if isValidId(settingId) &&
-        hasAnyTenantPerm(existing().businessId, ['manage_products', 'print_barcodes', 'manage_settings']);
+        incoming().id == settingId &&
+        (!('id' in existing()) || incoming().id == existing().id) &&
+        (
+          isAdmin() ||
+          ('businessId' in existing() && incoming().businessId == existing().businessId && hasAnyTenantPerm(existing().businessId, ['manage_products', 'print_barcodes', 'manage_settings']))
+        );
+      allow delete: if isValidId(settingId) && (
+        isAdmin() ||
+        ('businessId' in existing() && hasAnyTenantPerm(existing().businessId, ['manage_products', 'print_barcodes', 'manage_settings']))
+      );
     }
   }
 }
