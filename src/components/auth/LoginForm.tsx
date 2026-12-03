@@ -347,7 +347,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
       </form>
 
       {/* Separator */}
-      <div className="my-5 flex items-center gap-3">
+      <div className="my-5 hidden items-center gap-3" aria-hidden="true">
         <div className="h-px flex-1 bg-slate-200" />
         <span className="text-xs font-medium uppercase tracking-wider text-slate-400">ou</span>
         <div className="h-px flex-1 bg-slate-200" />
@@ -358,7 +358,9 @@ export const LoginForm: React.FC<LoginFormProps> = ({
         type="button"
         onClick={handleGoogleLogin}
         disabled={isLoading}
-        className="flex w-full items-center justify-center gap-2.5 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-2xs transition-all hover:bg-slate-50 active:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
+        aria-hidden="true"
+        tabIndex={-1}
+        className="hidden w-full items-center justify-center gap-2.5 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-2xs transition-all hover:bg-slate-50 active:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
       >
         {loadingMethod === 'google' ? (
           <>
