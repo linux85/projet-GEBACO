@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useMemo } from 'react';
 import {
   ERPState,
   getInitialERPState,
@@ -137,6 +137,15 @@ interface ERPContextType {
     unitsCreated: number;
     totalUnitsImported: number;
   };
+  bulkAddGeneratedProducts: (params: {
+    products: Product[];
+    newCategories?: Category[];
+    newSubCategories?: SubCategory[];
+    newBrands?: Brand[];
+    newUnits?: Unit[];
+    replaceExistingGenerated?: boolean;
+  }) => { addedCount: number; removedCount: number; totalBusinessProducts: number };
+  clearGeneratedTestProducts: () => number;
   updateProduct: (product: Product) => void;
   deleteProduct: (id: string) => void;
   deleteProducts: (ids: string[]) => void;
@@ -695,10 +704,22 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ] as Role['permissions'],
     };
 
-  const { paymentAlerts, lowStockAlerts } = computeAlerts(
-    state,
-    currentBusiness?.id || 'biz-1',
-    state.currentLocationId || 'all'
+  const { paymentAlerts, lowStockAlerts } = useMemo(
+    () =>
+      computeAlerts(
+        state,
+        currentBusiness?.id || 'biz-1',
+        state.currentLocationId || 'all'
+      ),
+    [
+      state.purchases,
+      state.sales,
+      state.contacts,
+      state.products,
+      state.locations,
+      currentBusiness?.id,
+      state.currentLocationId,
+    ]
   );
 
   // Determine if active session belongs to the Firebase administrator
@@ -1691,6 +1712,113 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unitsCreated,
       totalUnitsImported,
     };
+  };
+
+  const bulkAddGeneratedProducts: ERPContextType['bulkAddGeneratedProducts'] = ({
+    products: generatedProducts,
+    newCategories = [],
+    newSubCategories = [],
+    newBrands = [],
+    newUnits = [],
+    replaceExistingGenerated = false,
+  }) => {
+    const prev = stateRef.current;
+    const bizId =
+      (prev.businesses && prev.businesses.find((b) => b && b.id === prev.currentBusinessId))?.id ||
+      prev.businesses?.[0]?.id ||
+      prev.currentBusinessId ||
+      'biz-1';
+
+    let removedCount = 0;
+    const baseProducts = replaceExistingGenerated
+      ? prev.products.filter((p) => {
+          const isGeneratedForBiz =
+            p.businessId === bizId && String(p.sku || '').startsWith('GEN-');
+          if (isGeneratedForBiz) removedCount++;
+          return !isGeneratedForBiz;
+        })
+      : prev.products;
+
+    const existingSkuSet = new Set(
+      baseProducts
+        .filter((p) => p.businessId === bizId)
+        .map((p) => String(p.sku || '').trim().toLowerCase())
+    );
+
+    const uniqueNewProducts: Product[] = [];
+    for (const prod of generatedProducts) {
+      let candidateSku = String(prod.sku || '').trim();
+      let suffix = 1;
+      while (!candidateSku || existingSkuSet.has(candidateSku.toLowerCase())) {
+        candidateSku = `${prod.sku || 'GEN'}-${suffix++}`;
+      }
+      existingSkuSet.add(candidateSku.toLowerCase());
+      uniqueNewProducts.push({
+        ...prod,
+        businessId: bizId,
+        sku: candidateSku,
+      });
+    }
+
+    const nextCategories =
+      newCategories.length > 0 ? [...prev.categories, ...newCategories] : prev.categories;
+    const nextSubCategories =
+      newSubCategories.length > 0
+        ? [...(prev.subCategories || []), ...newSubCategories]
+        : prev.subCategories || [];
+    const nextBrands = newBrands.length > 0 ? [...prev.brands, ...newBrands] : prev.brands;
+    const nextUnits = newUnits.length > 0 ? [...prev.units, ...newUnits] : prev.units;
+    const nextProducts = [...uniqueNewProducts, ...baseProducts];
+
+    const nextState: ERPState = {
+      ...prev,
+      categories: nextCategories,
+      subCategories: nextSubCategories,
+      brands: nextBrands,
+      units: nextUnits,
+      products: nextProducts,
+    };
+
+    stateRef.current = nextState;
+    saveERPState(nextState);
+    markLocalDataModified();
+    setState(nextState);
+
+    const totalBusinessProducts = nextProducts.filter((p) => p.businessId === bizId).length;
+    return {
+      addedCount: uniqueNewProducts.length,
+      removedCount,
+      totalBusinessProducts,
+    };
+  };
+
+  const clearGeneratedTestProducts = (): number => {
+    const prev = stateRef.current;
+    const bizId =
+      (prev.businesses && prev.businesses.find((b) => b && b.id === prev.currentBusinessId))?.id ||
+      prev.businesses?.[0]?.id ||
+      prev.currentBusinessId ||
+      'biz-1';
+
+    let removedCount = 0;
+    const nextProducts = prev.products.filter((p) => {
+      const isGeneratedForBiz =
+        p.businessId === bizId && String(p.sku || '').startsWith('GEN-');
+      if (isGeneratedForBiz) removedCount++;
+      return !isGeneratedForBiz;
+    });
+
+    if (removedCount === 0) return 0;
+
+    const nextState: ERPState = {
+      ...prev,
+      products: nextProducts,
+    };
+    stateRef.current = nextState;
+    saveERPState(nextState);
+    markLocalDataModified();
+    setState(nextState);
+    return removedCount;
   };
 
   const updateProduct = (product: Product) => {
@@ -3098,6 +3226,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         addProduct,
         bulkImportProducts,
+        bulkAddGeneratedProducts,
+        clearGeneratedTestProducts,
         updateProduct,
         deleteProduct,
         deleteProducts,

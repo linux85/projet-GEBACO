@@ -154,10 +154,11 @@ export async function saveERPStateToCloud(
       'isAuthenticated' in state ? extractSharedERPData(state as ERPState) : (state as ERPSharedData);
 
     const payload = JSON.stringify(sharedData);
-    if (payload.length > 990000) {
+    if (payload.length > 995000) {
       console.warn(
-        `ERP cloud payload size (${payload.length} chars) approaches Firestore 1MB limit.`
+        `ERP cloud payload size (${payload.length} chars) exceeds Firestore 1MB limit; changes remain persisted locally.`
       );
+      return false;
     }
 
     await setDoc(

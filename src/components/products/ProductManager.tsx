@@ -35,12 +35,14 @@ import {
   GitBranch,
   MapPin,
   ShoppingBag,
+  Database,
 } from 'lucide-react';
 import { StockAdjustmentModal } from './StockAdjustmentModal';
 import { StockTransferModal } from './StockTransferModal';
 import { BarcodeGeneratorModal } from './BarcodeGeneratorModal';
 import { ProductImportModal } from './ProductImportModal';
 import { ProductExportModal } from './ProductExportModal';
+import { ProductGeneratorModal } from './ProductGeneratorModal';
 import { PurchaseCsvImportModal } from './PurchaseCsvImportModal';
 import { PurchaseCsvExportModal } from './PurchaseCsvExportModal';
 import { exportProductsStockToCSV } from '../../lib/productStockExport';
@@ -48,6 +50,8 @@ import { exportPurchasesToCSV, generatePurchaseImportTemplate } from '../../lib/
 import { uploadFileToFirebaseStorage } from '../../lib/firebase';
 import { usePagination } from '../../hooks/usePagination';
 import { Pagination } from '../common/Pagination';
+
+const FR_NAME_COLLATOR = new Intl.Collator('fr', { sensitivity: 'base', numeric: true });
 
 export const ProductManager: React.FC = () => {
   const {
@@ -95,6 +99,7 @@ export const ProductManager: React.FC = () => {
 
   const [showAddProductModal, setShowAddProductModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [showGeneratorModal, setShowGeneratorModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
   const [showPurchaseCsvImportModal, setShowPurchaseCsvImportModal] = useState(false);
   const [showPurchaseCsvExportModal, setShowPurchaseCsvExportModal] = useState(false);
@@ -453,26 +458,27 @@ export const ProductManager: React.FC = () => {
 
     if (catalogSortBy === 'default') return filtered;
 
+    if (catalogSortBy === 'stock_desc' || catalogSortBy === 'stock_asc') {
+      const stockCache = new Map<string, number>();
+      for (const item of filtered) {
+        stockCache.set(item.id, getProductStockForCatalog(item, selectedLocationFilter));
+      }
+      const direction = catalogSortBy === 'stock_desc' ? -1 : 1;
+      return [...filtered].sort(
+        (a, b) => direction * ((stockCache.get(a.id) ?? 0) - (stockCache.get(b.id) ?? 0))
+      );
+    }
+
     return [...filtered].sort((a, b) => {
       switch (catalogSortBy) {
         case 'name_asc':
-          return a.name.localeCompare(b.name, 'fr');
+          return FR_NAME_COLLATOR.compare(String(a.name || ''), String(b.name || ''));
         case 'name_desc':
-          return b.name.localeCompare(a.name, 'fr');
+          return FR_NAME_COLLATOR.compare(String(b.name || ''), String(a.name || ''));
         case 'price_desc':
           return (b.sellingPrice || 0) - (a.sellingPrice || 0);
         case 'price_asc':
           return (a.sellingPrice || 0) - (b.sellingPrice || 0);
-        case 'stock_desc':
-          return (
-            getProductStockForCatalog(b, selectedLocationFilter) -
-            getProductStockForCatalog(a, selectedLocationFilter)
-          );
-        case 'stock_asc':
-          return (
-            getProductStockForCatalog(a, selectedLocationFilter) -
-            getProductStockForCatalog(b, selectedLocationFilter)
-          );
         default:
           return 0;
       }
@@ -928,6 +934,16 @@ export const ProductManager: React.FC = () => {
             </>
           ) : (
             <>
+              <button
+                type="button"
+                onClick={() => setShowGeneratorModal(true)}
+                className="flex items-center justify-center space-x-2 px-3.5 min-h-[44px] sm:min-h-[38px] bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white font-bold rounded-xl text-xs transition-all border border-indigo-500/30 shadow-sm whitespace-nowrap cursor-pointer"
+                title="Générer un volume important de produits réalistes (10 000+) pour tester la pagination, la recherche et le filtrage"
+              >
+                <Database className="w-4 h-4 text-indigo-400 shrink-0" />
+                <span>Générer Test (10k+)</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setShowImportModal(true)}
@@ -3561,7 +3577,33 @@ export const ProductManager: React.FC = () => {
           setSelectedCategory('all');
           setSelectedSubCategory('all');
           setStockFilterMode('all');
+          catalogPagination.goToPage(1);
           setBulkActionToast('Catalogue produit importé et mis à jour avec succès.');
+          setTimeout(() => setBulkActionToast(null), 4000);
+        }}
+      />
+
+      {/* HIGH-VOLUME REALISTIC TEST DATA GENERATOR MODAL */}
+      <ProductGeneratorModal
+        isOpen={showGeneratorModal}
+        onClose={() => setShowGeneratorModal(false)}
+        onSuccess={({ addedCount, totalBusinessProducts }) => {
+          setSearchQuery('');
+          setSelectedCategory('all');
+          setSelectedSubCategory('all');
+          setStockFilterMode('all');
+          setCatalogSortBy('default');
+          catalogPagination.goToPage(1);
+          setBulkActionToast(
+            `${addedCount.toLocaleString('fr-FR')} produits générés et ajoutés (${totalBusinessProducts.toLocaleString('fr-FR')} articles au total).`
+          );
+          setTimeout(() => setBulkActionToast(null), 5000);
+        }}
+        onCleared={(removedCount) => {
+          catalogPagination.goToPage(1);
+          setBulkActionToast(
+            `${removedCount.toLocaleString('fr-FR')} produit(s) de test supprimé(s) du catalogue.`
+          );
           setTimeout(() => setBulkActionToast(null), 4000);
         }}
       />
