@@ -401,9 +401,25 @@
         "id": { "type": "string" },
         "businessId": { "type": "string" },
         "updatedAt": { "type": "string" },
-        "payload": { "type": "string" }
+        "payload": { "type": "string" },
+        "chunkCount": { "type": "number" },
+        "payloadHash": { "type": "string" }
       },
       "required": ["id", "businessId"]
+    },
+    "ERPDatabaseStateChunk": {
+      "title": "ERPDatabaseStateChunk",
+      "description": "Fragment d'état ERP pour les catalogues volumineux (> 800 Ko)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "stateId": { "type": "string" },
+        "businessId": { "type": "string" },
+        "index": { "type": "number" },
+        "data": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "stateId", "businessId", "index", "data"]
     },
     "Admin": {
       "title": "Admin",
@@ -429,6 +445,10 @@
     "/erp_state/{stateId}": {
       "schema": "ERPDatabaseState",
       "description": "État persistant de l'ERP isolé par businessId (ou master_erp_state pour super-admin)"
+    },
+    "/erp_state/{stateId}/chunks/{chunkId}": {
+      "schema": "ERPDatabaseStateChunk",
+      "description": "Fragments d'état ERP stockés en sous-collection lorsque le JSON dépasse la limite d'un document unique"
     },
     "/businesses/{businessId}": {
       "schema": "Business",

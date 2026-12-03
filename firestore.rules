@@ -188,11 +188,24 @@ service cloud.firestore {
 
     function isValidERPState(data) {
       return data.keys().hasAll(['id', 'businessId']) &&
-        data.keys().hasOnly(['id', 'businessId', 'updatedAt', 'payload']) &&
+        data.keys().hasOnly(['id', 'businessId', 'updatedAt', 'payload', 'chunkCount', 'payloadHash']) &&
         isValidId(data.id) &&
         isValidId(data.businessId) &&
         isOptStr(data, 'updatedAt', 64) &&
-        isOptStr(data, 'payload', 1000000);
+        isOptStr(data, 'payload', 1000000) &&
+        (!('chunkCount' in data) || data.chunkCount == null || (data.chunkCount is number && data.chunkCount >= 0 && data.chunkCount <= 500)) &&
+        isOptStr(data, 'payloadHash', 128);
+    }
+
+    function isValidERPStateChunk(data) {
+      return data.keys().hasAll(['id', 'stateId', 'businessId', 'index', 'data']) &&
+        data.keys().hasOnly(['id', 'stateId', 'businessId', 'index', 'data', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.stateId) &&
+        isValidId(data.businessId) &&
+        data.index is number && data.index >= 0 && data.index < 500 &&
+        data.data is string && data.data.size() <= 900000 &&
+        isOptStr(data, 'updatedAt', 64);
     }
 
     function isValidBusiness(data) {
@@ -664,6 +677,64 @@ service cloud.firestore {
         isRootAdmin() ||
         (stateId != 'master_erp_state' && 'businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_businesses'))
       );
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(stateId) && isValidId(chunkId) && (
+          (stateId == 'master_erp_state' && isRootAdmin()) ||
+          (stateId != 'master_erp_state' && (isAdmin() || isActiveAccessMember(stateId)))
+        );
+        allow list: if isValidId(stateId) && (
+          (stateId == 'master_erp_state' && isRootAdmin()) ||
+          (stateId != 'master_erp_state' && (isAdmin() || isActiveAccessMember(stateId)))
+        );
+        allow create: if isValidId(stateId) &&
+          isValidId(chunkId) &&
+          isValidERPStateChunk(incoming()) &&
+          incoming().id == chunkId &&
+          incoming().stateId == stateId &&
+          (
+            (stateId == 'master_erp_state' && isRootAdmin()) ||
+            (
+              stateId != 'master_erp_state' &&
+              incoming().businessId == stateId &&
+              hasAnyTenantPerm(stateId, [
+                'manage_businesses', 'manage_settings', 'manage_products',
+                'manage_purchases', 'manage_sales', 'adjust_stock',
+                'manage_expenses', 'manage_contacts', 'access_pos'
+              ])
+            )
+          );
+        allow update: if isValidId(stateId) &&
+          isValidId(chunkId) &&
+          isValidERPStateChunk(incoming()) &&
+          incoming().id == chunkId &&
+          incoming().stateId == stateId &&
+          (!('id' in existing()) || incoming().id == existing().id) &&
+          (
+            (stateId == 'master_erp_state' && isRootAdmin()) ||
+            (
+              stateId != 'master_erp_state' &&
+              incoming().businessId == stateId &&
+              (!('businessId' in existing()) || incoming().businessId == existing().businessId) &&
+              hasAnyTenantPerm(stateId, [
+                'manage_businesses', 'manage_settings', 'manage_products',
+                'manage_purchases', 'manage_sales', 'adjust_stock',
+                'manage_expenses', 'manage_contacts', 'access_pos'
+              ])
+            )
+          );
+        allow delete: if isValidId(stateId) && isValidId(chunkId) && (
+          (stateId == 'master_erp_state' && isRootAdmin()) ||
+          (
+            stateId != 'master_erp_state' &&
+            hasAnyTenantPerm(stateId, [
+              'manage_businesses', 'manage_settings', 'manage_products',
+              'manage_purchases', 'manage_sales', 'adjust_stock',
+              'manage_expenses', 'manage_contacts', 'access_pos'
+            ])
+          )
+        );
+      }
     }
 
     // Businesses (strict tenant isolation)

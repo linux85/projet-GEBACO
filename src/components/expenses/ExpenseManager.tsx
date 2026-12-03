@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useERP } from '../../context/ERPContext';
-import { Receipt, Plus, Search, Calendar, FolderPlus, X } from 'lucide-react';
+import { Expense } from '../../types';
+import { Receipt, Plus, Search, FolderPlus, X, Edit2, Trash2 } from 'lucide-react';
 import { usePagination } from '../../hooks/usePagination';
 import { Pagination } from '../common/Pagination';
 
@@ -9,43 +10,90 @@ export const ExpenseManager: React.FC = () => {
     state,
     currentBusiness,
     recordExpense,
+    updateExpense,
+    deleteExpense,
     addExpenseCategory,
   } = useERP();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [showAddExpenseModal, setShowAddExpenseModal] = useState(false);
   const [showAddCategoryModal, setShowAddCategoryModal] = useState(false);
+  const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
+  const [expenseToDelete, setExpenseToDelete] = useState<Expense | null>(null);
 
   const categories = state.expenseCategories.filter((c) => c.businessId === currentBusiness.id);
   const locations = state.locations.filter((l) => l.businessId === currentBusiness.id);
 
-  // New Expense Form
+  // Expense Form State
   const [categoryId, setCategoryId] = useState(categories[0]?.id || '');
   const [locationId, setLocationId] = useState(locations[0]?.id || '');
   const [amount, setAmount] = useState<number>(50000);
   const [expenseDate, setExpenseDate] = useState(new Date().toISOString().split('T')[0]);
+  const [paymentMethod, setPaymentMethod] = useState<Expense['paymentMethod']>('cash');
   const [note, setNote] = useState('');
 
   // New Category Form
   const [catName, setCatName] = useState('');
 
+  const handleOpenAddExpense = () => {
+    setEditingExpense(null);
+    setCategoryId(categories[0]?.id || '');
+    setLocationId(locations[0]?.id || '');
+    setAmount(50000);
+    setExpenseDate(new Date().toISOString().split('T')[0]);
+    setPaymentMethod('cash');
+    setNote('');
+    setShowAddExpenseModal(true);
+  };
+
+  const handleOpenEditExpense = (exp: Expense) => {
+    setEditingExpense(exp);
+    setCategoryId(exp.categoryId || categories[0]?.id || '');
+    setLocationId(exp.locationId || locations[0]?.id || '');
+    setAmount(exp.amount);
+    setExpenseDate(exp.expenseDate);
+    setPaymentMethod(exp.paymentMethod || 'cash');
+    setNote(exp.note || '');
+    setShowAddExpenseModal(true);
+  };
+
   const handleSaveExpense = (e: React.FormEvent) => {
     e.preventDefault();
     if (amount <= 0 || !categoryId) return;
 
-    recordExpense({
-      businessId: currentBusiness.id,
-      locationId: locationId || locations[0]?.id || 'loc-1',
-      categoryId,
-      referenceNo: `DEP-${Date.now().toString().slice(-6)}`,
-      expenseDate,
-      amount,
-      paymentMethod: 'cash',
-      note,
-    });
+    if (editingExpense) {
+      updateExpense({
+        ...editingExpense,
+        locationId: locationId || locations[0]?.id || editingExpense.locationId,
+        categoryId,
+        expenseDate,
+        amount,
+        paymentMethod,
+        note,
+      });
+    } else {
+      recordExpense({
+        businessId: currentBusiness.id,
+        locationId: locationId || locations[0]?.id || 'loc-1',
+        categoryId,
+        referenceNo: `DEP-${Date.now().toString().slice(-6)}`,
+        expenseDate,
+        amount,
+        paymentMethod,
+        note,
+      });
+    }
 
+    setEditingExpense(null);
     setShowAddExpenseModal(false);
     setNote('');
+  };
+
+  const handleConfirmDeleteExpense = () => {
+    if (expenseToDelete) {
+      deleteExpense(expenseToDelete.id);
+      setExpenseToDelete(null);
+    }
   };
 
   const handleSaveCategory = (e: React.FormEvent) => {
@@ -63,7 +111,12 @@ export const ExpenseManager: React.FC = () => {
     if (e.businessId !== currentBusiness.id) return false;
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
-      return e.referenceNo.toLowerCase().includes(q) || (e.note && e.note.toLowerCase().includes(q));
+      const cat = state.expenseCategories.find((c) => c.id === e.categoryId);
+      return (
+        e.referenceNo.toLowerCase().includes(q) ||
+        (e.note && e.note.toLowerCase().includes(q)) ||
+        (cat && cat.name.toLowerCase().includes(q))
+      );
     }
     return true;
   });
@@ -101,7 +154,7 @@ export const ExpenseManager: React.FC = () => {
             <span>Catégorie Dépense</span>
           </button>
           <button
-            onClick={() => setShowAddExpenseModal(true)}
+            onClick={handleOpenAddExpense}
             className="flex-1 sm:flex-none flex items-center justify-center space-x-1.5 px-4 min-h-[44px] sm:min-h-[38px] bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-rose-900/30 whitespace-nowrap"
           >
             <Plus className="w-4 h-4 shrink-0" />
@@ -110,8 +163,8 @@ export const ExpenseManager: React.FC = () => {
         </div>
       </div>
 
-      {/* Total Expense Summary Card */}
-      <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      {/* Total Expense Summary Card + Search */}
+      <div className="bg-slate-900 border border-slate-800 p-4 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">
             Total Dépenses Enregistrées
@@ -119,9 +172,20 @@ export const ExpenseManager: React.FC = () => {
           <div className="text-xl sm:text-2xl font-black text-rose-400 mt-1 tabular-nums">
             {totalExpenseSum.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
           </div>
+          <div className="text-xs text-slate-400 font-medium mt-0.5">
+            {filteredExpenses.length} dépense(s) comptabilisée(s)
+          </div>
         </div>
-        <div className="text-xs text-slate-400 font-medium">
-          {filteredExpenses.length} dépense(s) comptabilisée(s)
+
+        <div className="relative w-full md:w-72">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Rechercher référence, catégorie, motif..."
+            className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+          />
         </div>
       </div>
 
@@ -131,7 +195,7 @@ export const ExpenseManager: React.FC = () => {
         className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
       >
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs min-w-[640px]">
+          <table className="w-full text-left text-xs min-w-[700px]">
           <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
             <tr>
               <th className="p-3">Référence</th>
@@ -140,12 +204,13 @@ export const ExpenseManager: React.FC = () => {
               <th className="p-3">Date</th>
               <th className="p-3">Note / Motif</th>
               <th className="p-3 text-right">Montant</th>
+              <th className="p-3 text-right">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-800">
             {expensePagination.totalItems === 0 ? (
               <tr>
-                <td colSpan={6} className="p-8 text-center text-slate-500">
+                <td colSpan={7} className="p-8 text-center text-slate-500">
                   Aucune dépense enregistrée.
                 </td>
               </tr>
@@ -163,6 +228,24 @@ export const ExpenseManager: React.FC = () => {
                     <td className="p-3 text-slate-300 italic">{exp.note || '-'}</td>
                     <td className="p-3 text-right font-black text-rose-400 text-sm tabular-nums">
                       {exp.amount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
+                    </td>
+                    <td className="p-3 text-right">
+                      <div className="inline-flex items-center justify-end space-x-1.5">
+                        <button
+                          onClick={() => handleOpenEditExpense(exp)}
+                          className="p-1.5 bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white rounded-lg border border-blue-500/30 transition-colors"
+                          title="Modifier cette dépense"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={() => setExpenseToDelete(exp)}
+                          className="p-1.5 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white rounded-lg border border-rose-500/30 transition-colors"
+                          title="Supprimer cette dépense"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -189,12 +272,14 @@ export const ExpenseManager: React.FC = () => {
         />
       </div>
 
-      {/* ADD EXPENSE MODAL */}
+      {/* ADD / EDIT EXPENSE MODAL */}
       {showAddExpenseModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 sm:p-4 overflow-y-auto">
           <div className="bg-slate-900 border border-slate-800 text-white rounded-2xl p-4 sm:p-6 w-full max-w-md shadow-2xl space-y-4 my-auto max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="font-bold text-base text-white">Saisie d'une Dépense</h3>
+              <h3 className="font-bold text-base text-white">
+                {editingExpense ? `Modifier la Dépense (${editingExpense.referenceNo})` : "Saisie d'une Dépense"}
+              </h3>
               <button onClick={() => setShowAddExpenseModal(false)} className="text-slate-400 hover:text-white">
                 <X className="w-5 h-5" />
               </button>
@@ -277,10 +362,53 @@ export const ExpenseManager: React.FC = () => {
                   type="submit"
                   className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-bold"
                 >
-                  Enregistrer Dépense
+                  {editingExpense ? 'Enregistrer Modifications' : 'Enregistrer Dépense'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRM DELETE EXPENSE MODAL */}
+      {expenseToDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+          <div className="bg-slate-900 border border-slate-800 text-white rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4">
+            <div className="flex items-center space-x-3 text-rose-400 border-b border-slate-800 pb-3">
+              <div className="p-2 bg-rose-500/20 rounded-xl">
+                <Trash2 className="w-6 h-6 text-rose-400" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base text-white">Supprimer la Dépense</h3>
+                <p className="text-xs text-slate-400">Action irréversible</p>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Voulez-vous vraiment supprimer la dépense{' '}
+              <strong className="font-mono text-white">{expenseToDelete.referenceNo}</strong> d'un montant de{' '}
+              <strong className="text-rose-400">
+                {expenseToDelete.amount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
+              </strong>{' '}
+              ({expenseToDelete.expenseDate}) ?
+            </p>
+
+            <div className="flex justify-end space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setExpenseToDelete(null)}
+                className="px-4 py-2 bg-slate-800 text-slate-300 rounded-lg text-xs font-semibold hover:bg-slate-700"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteExpense}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold shadow-md"
+              >
+                Oui, Supprimer
+              </button>
+            </div>
           </div>
         </div>
       )}

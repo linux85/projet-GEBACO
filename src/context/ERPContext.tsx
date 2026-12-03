@@ -10,6 +10,10 @@ import {
   getSyncMetadata,
   markLocalDataModified,
   markCloudSyncCompleted,
+  loadERPStateFromIndexedDB,
+  hasIDBOverflowMarker,
+  queueCloudEntityDeletions,
+  QueuedEntityDeletion,
 } from '../lib/storage';
 import {
   saveERPStateToCloud,
@@ -88,6 +92,7 @@ interface ERPContextType {
   setLanguage: (lang: 'fr' | 'en') => void;
   addBusiness: (business: Omit<Business, 'id' | 'createdAt'>) => void;
   updateBusiness: (business: Business) => void;
+  deleteBusiness: (id: string) => void;
   addLocation: (location: Omit<BusinessLocation, 'id'>) => void;
   updateLocation: (location: BusinessLocation) => void;
   deleteLocation: (id: string) => void;
@@ -208,7 +213,10 @@ interface ERPContextType {
   deleteSale: (id: string) => void;
   updateSaleStatus: (saleId: string, status: Sale['status'], paymentStatus: Sale['paymentStatus']) => void;
   recordExpense: (expense: Omit<Expense, 'id'>) => void;
+  updateExpense: (expense: Expense) => void;
+  deleteExpense: (id: string) => void;
   addExpenseCategory: (cat: Omit<ExpenseCategory, 'id'>) => void;
+  deleteExpenseCategory: (id: string) => void;
   recordStockAdjustment: (adj: Omit<StockAdjustment, 'id'>) => void;
   updateStockAdjustment: (adj: StockAdjustment) => void;
   deleteStockAdjustment: (id: string) => void;
@@ -268,8 +276,65 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const cloudSnapshotUnsubRef = useRef<(() => void) | null>(null);
   const isInitialCloudLoadDone = useRef(false);
   const isSyncingFromCloud = useRef(false);
+  const suppressMutationTrackingRef = useRef(false);
+  const hasUserMutatedRef = useRef(false);
+  const idbHydrationPromiseRef = useRef<Promise<void> | null>(null);
 
   const clearLogoutReason = () => setLogoutReason(null);
+
+  // Hydrate lossless IndexedDB copy on mount (crucial when localStorage 5MB quota is exceeded)
+  useEffect(() => {
+    let cancelled = false;
+    let hadLocalStorageState = false;
+    try {
+      hadLocalStorageState = Boolean(localStorage.getItem('erp_app_state_v1'));
+    } catch {
+      hadLocalStorageState = false;
+    }
+
+    const promise = (async () => {
+      try {
+        const idbResult = await loadERPStateFromIndexedDB();
+        if (
+          cancelled ||
+          !idbResult ||
+          !idbResult.state ||
+          hasUserMutatedRef.current
+        ) {
+          return;
+        }
+        const shouldHydrateFromIDB =
+          hasIDBOverflowMarker() || !hadLocalStorageState;
+        if (!shouldHydrateFromIDB) return;
+
+        suppressMutationTrackingRef.current = true;
+        setState((prev) => {
+          const hydrated = normalizeERPState({
+            ...idbResult.state,
+            isAuthenticated: prev.isAuthenticated,
+            currentUserId: prev.currentUserId || idbResult.state.currentUserId,
+            currentBusinessId:
+              prev.currentBusinessId || idbResult.state.currentBusinessId,
+            currentLocationId:
+              prev.currentLocationId || idbResult.state.currentLocationId,
+            language: prev.language || idbResult.state.language,
+          });
+          stateRef.current = hydrated;
+          lastSavedSharedJsonRef.current = JSON.stringify(
+            extractSharedERPData(hydrated)
+          );
+          return hydrated;
+        });
+      } catch {
+        // Ignore IndexedDB hydration errors
+      }
+    })();
+
+    idbHydrationPromiseRef.current = promise;
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Track Firebase Authentication user UID changes and automatically recognize the Firebase Admin UID
   useEffect(() => {
@@ -314,6 +379,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             users: nextUsers,
             currentUserId: matchingUser.id,
           };
+          suppressMutationTrackingRef.current = true;
           saveERPState(next);
           return next;
         });
@@ -337,6 +403,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       await auth.authStateReady().catch(() => {});
+      if (idbHydrationPromiseRef.current) {
+        await idbHydrationPromiseRef.current.catch(() => {});
+      }
       if (cancelled) return;
 
       // Firestore rules require an active authenticated Firebase client session (auth.currentUser)
@@ -392,12 +461,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           if (localIsNewer) {
             const nowIso = new Date().toISOString();
+            const syncedMutationAt = syncMeta.lastLocalMutationAt || nowIso;
             const saved = await saveERPStateToCloud(stateRef.current, nowIso, {
               businessId: resolvedBizId,
             });
             if (!cancelled) {
               if (saved) {
-                markCloudSyncCompleted(nowIso);
+                markCloudSyncCompleted(nowIso, syncedMutationAt);
                 setLastCloudSyncTime(new Date());
                 setCloudSyncStatus('synced');
               } else {
@@ -481,12 +551,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             );
           if (canBootstrapCloud) {
             const nowIso = new Date().toISOString();
+            const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
             const saved = await saveERPStateToCloud(stateRef.current, nowIso, {
               businessId: resolvedBizId,
             });
             if (!cancelled) {
               if (saved) {
-                markCloudSyncCompleted(nowIso);
+                markCloudSyncCompleted(nowIso, syncedMutationAt);
                 setLastCloudSyncTime(new Date());
                 setCloudSyncStatus('synced');
               } else {
@@ -514,12 +585,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (incomingData, incomingUpdatedAt) => {
           if (incomingData && incomingData.businesses && incomingData.businesses.length > 0) {
             const syncMeta = getSyncMetadata();
+            if (pendingCloudSaveTimerRef.current !== null || syncMeta.hasPendingCloudSync) {
+              return;
+            }
             const localMutationMs = syncMeta.lastLocalMutationAt
               ? Date.parse(syncMeta.lastLocalMutationAt)
               : 0;
             const incomingMs = incomingUpdatedAt ? Date.parse(incomingUpdatedAt) : 0;
             if (
-              syncMeta.hasPendingCloudSync &&
               localMutationMs > 0 &&
               (!incomingMs || localMutationMs > incomingMs)
             ) {
@@ -602,12 +675,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const sharedChanged = currentSharedJson !== lastSavedSharedJsonRef.current;
     lastSavedSharedJsonRef.current = currentSharedJson;
 
-    if (isSyncingFromCloud.current) {
+    if (isSyncingFromCloud.current || suppressMutationTrackingRef.current) {
       isSyncingFromCloud.current = false;
+      suppressMutationTrackingRef.current = false;
       return;
     }
 
     if (sharedChanged && state.isAuthenticated) {
+      hasUserMutatedRef.current = true;
       markLocalDataModified();
     }
 
@@ -634,11 +709,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       pendingCloudSaveTimerRef.current = null;
       try {
         const nowIso = new Date().toISOString();
-        const success = await saveERPStateToCloud(state, nowIso, {
-          businessId: state.currentBusinessId,
+        const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
+        const latestState = stateRef.current;
+        const success = await saveERPStateToCloud(latestState, nowIso, {
+          businessId: latestState.currentBusinessId,
         });
         if (success) {
-          markCloudSyncCompleted(nowIso);
+          markCloudSyncCompleted(nowIso, syncedMutationAt);
           setLastCloudSyncTime(new Date());
           setCloudSyncStatus('synced');
         } else {
@@ -667,10 +744,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       setCloudSyncStatus('syncing');
       const nowIso = new Date().toISOString();
+      const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
       saveERPStateToCloud(current, nowIso, { businessId: current.currentBusinessId })
         .then((ok) => {
           if (ok) {
-            markCloudSyncCompleted(nowIso);
+            markCloudSyncCompleted(nowIso, syncedMutationAt);
             setLastCloudSyncTime(new Date());
             setCloudSyncStatus('synced');
           } else {
@@ -689,8 +767,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveERPState(current);
         if (current.isAuthenticated && auth.currentUser && navigator.onLine && getSyncMetadata().hasPendingCloudSync) {
           const nowIso = new Date().toISOString();
+          const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
           void saveERPStateToCloud(current, nowIso, { businessId: current.currentBusinessId }).then((ok) => {
-            if (ok) markCloudSyncCompleted(nowIso);
+            if (ok) markCloudSyncCompleted(nowIso, syncedMutationAt);
           });
         }
       }
@@ -716,11 +795,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCloudSyncStatus('syncing');
     try {
       const nowIso = new Date().toISOString();
+      const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
       const success = await saveERPStateToCloud(stateRef.current, nowIso, {
         businessId: stateRef.current.currentBusinessId,
       });
       if (success) {
-        markCloudSyncCompleted(nowIso);
+        markCloudSyncCompleted(nowIso, syncedMutationAt);
         setLastCloudSyncTime(new Date());
         setCloudSyncStatus('synced');
         return true;
@@ -977,6 +1057,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
+    suppressMutationTrackingRef.current = true;
     setState((prev) => {
       const targetUser = prev.users.find(
         (u) =>
@@ -1104,6 +1185,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         userId: serverAuth.userId,
       });
 
+      suppressMutationTrackingRef.current = true;
       setState((prev) => {
         const matched = prev.users.find(
           (u) =>
@@ -1265,11 +1347,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           (hadPendingTimer || getSyncMetadata().hasPendingCloudSync)
         ) {
           const nowIso = new Date().toISOString();
+          const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
           const ok = await saveERPStateToCloud(snapshotToFlush, nowIso, {
             businessId: snapshotToFlush.currentBusinessId,
           });
           if (ok) {
-            markCloudSyncCompleted(nowIso);
+            markCloudSyncCompleted(nowIso, syncedMutationAt);
           }
         }
       } catch {
@@ -1347,6 +1430,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               currentUserId: matched.id,
               currentBusinessId: matched.businessId || prev.currentBusinessId,
             };
+            suppressMutationTrackingRef.current = true;
             saveERPState(next);
             return next;
           });
@@ -1456,6 +1540,79 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
   };
 
+  const deleteBusiness = (businessId: string) => {
+    if (!hasPermission('manage_businesses')) return;
+    const current = stateRef.current;
+    if (current.businesses.length <= 1) return;
+
+    const deletions: QueuedEntityDeletion[] = [{ collection: 'businesses', id: businessId }];
+    const collect = (col: string, items: { id: string; businessId?: string }[] = []) => {
+      items.forEach((it) => {
+        if (it?.businessId === businessId && it.id) {
+          deletions.push({ collection: col, id: it.id });
+        }
+      });
+    };
+    collect('locations', current.locations);
+    collect('roles', current.roles);
+    collect('contacts', current.contacts);
+    collect('products', current.products);
+    collect('categories', current.categories);
+    collect('sub_categories', current.subCategories);
+    collect('brands', current.brands);
+    collect('units', current.units);
+    collect('variation_templates', current.variationTemplates);
+    collect('purchases', current.purchases);
+    collect('sales', current.sales);
+    collect('expenses', current.expenses);
+    collect('expense_categories', current.expenseCategories);
+    collect('stock_adjustments', current.stockAdjustments);
+    collect('stock_transfers', current.stockTransfers);
+    collect('stock_inventories', current.stockInventories);
+    collect('register_logs', current.registerLogs);
+    collect('barcode_settings', current.barcodeSettings);
+    queueCloudEntityDeletions(deletions);
+
+    setState((prev) => {
+      if (prev.businesses.length <= 1) return prev;
+      const remainingBusinesses = prev.businesses.filter((b) => b.id !== businessId);
+      const remainingLocations = prev.locations.filter((l) => l.businessId !== businessId);
+      const nextBizId =
+        prev.currentBusinessId === businessId
+          ? remainingBusinesses[0]?.id || prev.currentBusinessId
+          : prev.currentBusinessId;
+      const nextLocId =
+        prev.currentBusinessId === businessId
+          ? remainingLocations.find((l) => l.businessId === nextBizId)?.id || 'all'
+          : prev.currentLocationId;
+      return {
+        ...prev,
+        businesses: remainingBusinesses,
+        locations: remainingLocations,
+        roles: prev.roles.filter((r) => r.businessId !== businessId),
+        users: prev.users.filter((u) => u.businessId !== businessId || u.id === prev.currentUserId || u.firebaseUid === FIREBASE_ADMIN_UID),
+        contacts: prev.contacts.filter((c) => c.businessId !== businessId),
+        products: prev.products.filter((p) => p.businessId !== businessId),
+        categories: prev.categories.filter((c) => c.businessId !== businessId),
+        subCategories: (prev.subCategories || []).filter((sc) => sc.businessId !== businessId),
+        brands: prev.brands.filter((b) => b.businessId !== businessId),
+        units: prev.units.filter((u) => u.businessId !== businessId),
+        variationTemplates: (prev.variationTemplates || []).filter((vt) => vt.businessId !== businessId),
+        purchases: prev.purchases.filter((p) => p.businessId !== businessId),
+        sales: prev.sales.filter((s) => s.businessId !== businessId),
+        expenses: prev.expenses.filter((e) => e.businessId !== businessId),
+        expenseCategories: prev.expenseCategories.filter((ec) => ec.businessId !== businessId),
+        stockAdjustments: prev.stockAdjustments.filter((sa) => sa.businessId !== businessId),
+        stockTransfers: (prev.stockTransfers || []).filter((st) => st.businessId !== businessId),
+        stockInventories: (prev.stockInventories || []).filter((si) => si.businessId !== businessId),
+        registerLogs: (prev.registerLogs || []).filter((rl) => rl.businessId !== businessId),
+        barcodeSettings: (prev.barcodeSettings || []).filter((bs) => bs.businessId !== businessId),
+        currentBusinessId: nextBizId,
+        currentLocationId: nextLocId,
+      };
+    });
+  };
+
   const addLocation = (location: Omit<BusinessLocation, 'id'>) => {
     if (!hasPermission('manage_locations')) return;
     const newLoc: BusinessLocation = { ...location, id: `loc-${Date.now()}` };
@@ -1472,6 +1629,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteLocation = (locationId: string) => {
     if (!hasPermission('manage_locations')) return;
+    queueCloudEntityDeletions([{ collection: 'locations', id: locationId }]);
     setState((prev) => {
       const remainingLocations = prev.locations.filter((l) => l.id !== locationId);
       const newLocId = prev.currentLocationId === locationId
@@ -1552,9 +1710,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteUser = (userId: string) => {
     if (!hasPermission('manage_users')) return;
     if (userId === 'usr-firebase-admin' || userId === currentUser.id) return;
+    const target = stateRef.current.users.find((u) => u.id === userId);
+    if (!isFirebaseAdmin && target?.firebaseUid === FIREBASE_ADMIN_UID) return;
+    queueCloudEntityDeletions([{ collection: 'users', id: userId }]);
     setState((prev) => {
-      const target = prev.users.find((u) => u.id === userId);
-      if (!isFirebaseAdmin && target?.firebaseUid === FIREBASE_ADMIN_UID) {
+      const targetUser = prev.users.find((u) => u.id === userId);
+      if (!isFirebaseAdmin && targetUser?.firebaseUid === FIREBASE_ADMIN_UID) {
         return prev;
       }
       return {
@@ -1600,6 +1761,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteRole = (roleId: string) => {
     if (!hasPermission('manage_roles')) return;
     if (roleId === 'role-admin') return;
+    queueCloudEntityDeletions([{ collection: 'roles', id: roleId }]);
     setState((prev) => ({
       ...prev,
       roles: prev.roles.filter((r) => r.id !== roleId),
@@ -1626,6 +1788,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteContact = (contactId: string) => {
     if (!hasPermission('manage_contacts')) return;
+    queueCloudEntityDeletions([{ collection: 'contacts', id: contactId }]);
     setState((prev) => ({
       ...prev,
       contacts: prev.contacts.filter((c) => c.id !== contactId),
@@ -1965,14 +2128,21 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'biz-1';
 
     let removedCount = 0;
+    const removedIds: string[] = [];
     const baseProducts = replaceExistingGenerated
       ? prev.products.filter((p) => {
           const isGeneratedForBiz =
             p.businessId === bizId && String(p.sku || '').startsWith('GEN-');
-          if (isGeneratedForBiz) removedCount++;
+          if (isGeneratedForBiz) {
+            removedCount++;
+            removedIds.push(p.id);
+          }
           return !isGeneratedForBiz;
         })
       : prev.products;
+    if (removedIds.length > 0) {
+      queueCloudEntityDeletions(removedIds.map((id) => ({ collection: 'products', id })));
+    }
 
     const existingSkuSet = new Set(
       baseProducts
@@ -2037,15 +2207,20 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'biz-1';
 
     let removedCount = 0;
+    const removedIds: string[] = [];
     const nextProducts = prev.products.filter((p) => {
       const isGeneratedForBiz =
         p.businessId === bizId && String(p.sku || '').startsWith('GEN-');
-      if (isGeneratedForBiz) removedCount++;
+      if (isGeneratedForBiz) {
+        removedCount++;
+        removedIds.push(p.id);
+      }
       return !isGeneratedForBiz;
     });
 
     if (removedCount === 0) return 0;
 
+    queueCloudEntityDeletions(removedIds.map((id) => ({ collection: 'products', id })));
     const nextState: ERPState = {
       ...prev,
       products: nextProducts,
@@ -2067,6 +2242,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteProduct = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    queueCloudEntityDeletions([{ collection: 'products', id }]);
     setState((prev) => ({
       ...prev,
       products: prev.products.filter((p) => p.id !== id),
@@ -2076,6 +2252,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteProducts = (ids: string[]) => {
     if (!hasPermission('manage_products')) return;
     if (!ids || ids.length === 0) return;
+    queueCloudEntityDeletions(ids.map((id) => ({ collection: 'products', id })));
     const idSet = new Set(ids);
     setState((prev) => ({
       ...prev,
@@ -2099,6 +2276,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteCategory = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    const removedSubIds = (stateRef.current.subCategories || [])
+      .filter((s) => s.categoryId === id)
+      .map((s) => ({ collection: 'sub_categories', id: s.id }));
+    queueCloudEntityDeletions([{ collection: 'categories', id }, ...removedSubIds]);
     setState((prev) => ({
       ...prev,
       categories: prev.categories.filter((c) => c.id !== id),
@@ -2125,6 +2306,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteSubCategory = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    queueCloudEntityDeletions([{ collection: 'sub_categories', id }]);
     setState((prev) => ({
       ...prev,
       subCategories: (prev.subCategories || []).filter((s) => s.id !== id),
@@ -2147,6 +2329,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteBrand = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    queueCloudEntityDeletions([{ collection: 'brands', id }]);
     setState((prev) => ({
       ...prev,
       brands: prev.brands.filter((b) => b.id !== id),
@@ -2169,6 +2352,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteUnit = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    queueCloudEntityDeletions([{ collection: 'units', id }]);
     setState((prev) => ({
       ...prev,
       units: prev.units.filter((u) => u.id !== id),
@@ -2194,6 +2378,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteVariationTemplate = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    queueCloudEntityDeletions([{ collection: 'variation_templates', id }]);
     setState((prev) => ({
       ...prev,
       variationTemplates: prev.variationTemplates.filter((v) => v.id !== id),
@@ -2313,6 +2498,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deletePurchase = (purchaseId: string) => {
     if (!hasPermission('manage_purchases')) return;
+    queueCloudEntityDeletions([{ collection: 'purchases', id: purchaseId }]);
     setState((prev) => {
       const purchase = prev.purchases.find((p) => p.id === purchaseId);
       if (!purchase) return prev;
@@ -2772,6 +2958,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ) {
       return;
     }
+    queueCloudEntityDeletions([{ collection: 'sales', id: saleId }]);
     setState((prev) => {
       const sale = prev.sales.find((s) => s.id === saleId);
       if (!sale) return prev;
@@ -2897,12 +3084,38 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setState((prev) => ({ ...prev, expenses: [newExp, ...prev.expenses] }));
   };
 
+  const updateExpense = (expense: Expense) => {
+    if (!hasPermission('manage_expenses')) return;
+    setState((prev) => ({
+      ...prev,
+      expenses: prev.expenses.map((e) => (e.id === expense.id ? expense : e)),
+    }));
+  };
+
+  const deleteExpense = (expenseId: string) => {
+    if (!hasPermission('manage_expenses')) return;
+    queueCloudEntityDeletions([{ collection: 'expenses', id: expenseId }]);
+    setState((prev) => ({
+      ...prev,
+      expenses: prev.expenses.filter((e) => e.id !== expenseId),
+    }));
+  };
+
   const addExpenseCategory = (cat: Omit<ExpenseCategory, 'id'>) => {
     if (!hasPermission('manage_expenses')) return;
     const newCat: ExpenseCategory = { ...cat, id: `exp-cat-${Date.now()}` };
     setState((prev) => ({
       ...prev,
       expenseCategories: [...prev.expenseCategories, newCat],
+    }));
+  };
+
+  const deleteExpenseCategory = (catId: string) => {
+    if (!hasPermission('manage_expenses')) return;
+    queueCloudEntityDeletions([{ collection: 'expense_categories', id: catId }]);
+    setState((prev) => ({
+      ...prev,
+      expenseCategories: prev.expenseCategories.filter((c) => c.id !== catId),
     }));
   };
 
@@ -2993,6 +3206,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteStockAdjustment = (adjId: string) => {
     if (!hasPermission('adjust_stock')) return;
+    queueCloudEntityDeletions([{ collection: 'stock_adjustments', id: adjId }]);
     setState((prev) => {
       const adj = prev.stockAdjustments.find((a) => a.id === adjId);
       if (!adj) return prev;
@@ -3119,6 +3333,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteStockTransfer = (transferId: string) => {
     if (!hasPermission('adjust_stock')) return;
+    queueCloudEntityDeletions([{ collection: 'stock_transfers', id: transferId }]);
     setState((prev) => {
       const trf = (prev.stockTransfers || []).find((t) => t.id === transferId);
       if (!trf) return prev;
@@ -3403,6 +3618,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteStockInventory = (inventoryId: string) => {
     if (!hasPermission('adjust_stock')) return;
+    queueCloudEntityDeletions([{ collection: 'stock_inventories', id: inventoryId }]);
     setState((prev) => ({
       ...prev,
       stockInventories: (prev.stockInventories || []).filter((i) => i.id !== inventoryId),
@@ -3471,6 +3687,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const resetAllData = () => {
     if (!isFirebaseAdmin && !hasPermission('manage_settings')) return;
     const fresh = resetERPState();
+    suppressMutationTrackingRef.current = true;
+    stateRef.current = fresh;
+    lastSavedSharedJsonRef.current = JSON.stringify(extractSharedERPData(fresh));
     setState(fresh);
   };
 
@@ -3489,8 +3708,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const parsed = JSON.parse(jsonString);
       if (parsed && parsed.businesses && parsed.products) {
-        setState(parsed);
-        saveERPState(parsed);
+        const normalized = normalizeERPState(parsed, {
+          currentUserId: stateRef.current.currentUserId,
+          isAuthenticated: stateRef.current.isAuthenticated,
+          language: stateRef.current.language,
+        });
+        stateRef.current = normalized;
+        saveERPState(normalized);
+        markLocalDataModified();
+        setState(normalized);
         return true;
       }
     } catch (e) {
@@ -3517,6 +3743,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setLanguage,
         addBusiness,
         updateBusiness,
+        deleteBusiness,
         addLocation,
         updateLocation,
         deleteLocation,
@@ -3564,7 +3791,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteSale,
         updateSaleStatus,
         recordExpense,
+        updateExpense,
+        deleteExpense,
         addExpenseCategory,
+        deleteExpenseCategory,
         recordStockAdjustment,
         updateStockAdjustment,
         deleteStockAdjustment,

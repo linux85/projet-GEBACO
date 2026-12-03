@@ -9,6 +9,7 @@ export const BusinessManager: React.FC = () => {
     currentBusiness,
     addBusiness,
     updateBusiness,
+    deleteBusiness,
     addLocation,
     updateLocation,
     deleteLocation,
@@ -19,6 +20,7 @@ export const BusinessManager: React.FC = () => {
 
   // New & Edit Business State
   const [editingBusiness, setEditingBusiness] = useState<Business | null>(null);
+  const [businessToDelete, setBusinessToDelete] = useState<Business | null>(null);
   const [bizName, setBizName] = useState('');
   const [bizCurrency, setBizCurrency] = useState('FCFA');
   const [bizCurrencyCode, setBizCurrencyCode] = useState('XOF');
@@ -171,6 +173,13 @@ export const BusinessManager: React.FC = () => {
     }
   };
 
+  const handleConfirmDeleteBusiness = () => {
+    if (businessToDelete) {
+      deleteBusiness(businessToDelete.id);
+      setBusinessToDelete(null);
+    }
+  };
+
   const handleSaveInvoiceLayout = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedLocForLayout) return;
@@ -317,6 +326,15 @@ export const BusinessManager: React.FC = () => {
                   >
                     <Edit2 className="w-3.5 h-3.5" />
                   </button>
+                  {state.businesses.length > 1 && (
+                    <button
+                      onClick={() => setBusinessToDelete(biz)}
+                      className="p-2 bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white rounded-xl text-xs font-bold border border-rose-500/30 transition-colors"
+                      title="Supprimer ce commerce"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
                     onClick={() => setBusinessId(biz.id)}
                     disabled={biz.id === currentBusiness.id}
@@ -707,6 +725,53 @@ export const BusinessManager: React.FC = () => {
               <button
                 type="button"
                 onClick={handleConfirmDeleteLocation}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold shadow-md"
+              >
+                Oui, Supprimer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRM DELETE BUSINESS MODAL */}
+      {businessToDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+          <div className="bg-slate-900 border border-slate-800 text-white rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4">
+            <div className="flex items-center space-x-3 text-rose-400 border-b border-slate-800 pb-3">
+              <div className="p-2 bg-rose-500/20 rounded-xl">
+                <Trash2 className="w-6 h-6 text-rose-400" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base text-white">Supprimer le Commerce</h3>
+                <p className="text-xs text-slate-400">Action irréversible</p>
+              </div>
+            </div>
+
+            <div className="space-y-2 text-xs text-slate-300">
+              <p>
+                Êtes-vous sûr de vouloir supprimer l'entreprise{' '}
+                <strong className="text-white font-bold">"{businessToDelete.name}"</strong> ?
+              </p>
+              <div className="p-3 bg-rose-950/40 border border-rose-700/50 rounded-xl text-rose-200 flex items-start space-x-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                <span>
+                  Tous les magasins, produits, ventes, achats et dépenses associés à ce commerce seront également supprimés.
+                </span>
+              </div>
+            </div>
+
+            <div className="flex justify-end space-x-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setBusinessToDelete(null)}
+                className="px-4 py-2 bg-slate-800 text-slate-300 rounded-lg text-xs font-semibold hover:bg-slate-700"
+              >
+                Annuler
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteBusiness}
                 className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-bold shadow-md"
               >
                 Oui, Supprimer

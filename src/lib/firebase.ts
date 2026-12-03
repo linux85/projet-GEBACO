@@ -34,7 +34,14 @@ import {
   listAll,
 } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { ERPState, ERPSharedData, extractSharedERPData } from './storage';
+import {
+  ERPState,
+  ERPSharedData,
+  extractSharedERPData,
+  QueuedEntityDeletion,
+  getQueuedCloudEntityDeletions,
+  removeQueuedCloudEntityDeletions,
+} from './storage';
 
 // Initialize Firebase App
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
@@ -138,6 +145,8 @@ testConnection().catch(() => {});
 const CLOUD_MASTER_DOC_ID = 'master_erp_state';
 const CLOUD_STATE_COLLECTION = 'erp_state';
 const USER_ACCESS_COLLECTION = 'user_access';
+const INLINE_PAYLOAD_MAX_CHARS = 750000;
+const CHUNK_SIZE_CHARS = 700000;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ALLOWED_UPLOAD_MIME_TYPES = new Set([
   'image/jpeg',
@@ -314,6 +323,213 @@ export async function syncUserAccessDirectory(
   }
 }
 
+async function writeERPStatePayloadDoc(
+  targetDocId: string,
+  businessId: string,
+  payloadStr: string,
+  updatedAt: string
+): Promise<void> {
+  const headerRef = doc(db, CLOUD_STATE_COLLECTION, targetDocId);
+
+  if (payloadStr.length <= INLINE_PAYLOAD_MAX_CHARS) {
+    await setDoc(
+      headerRef,
+      {
+        id: targetDocId,
+        businessId,
+        updatedAt,
+        payload: payloadStr,
+        chunkCount: 0,
+      },
+      { merge: true }
+    );
+    return;
+  }
+
+  // Split large payloads (e.g., 10,000+ products) into subcollection chunks
+  const chunks: string[] = [];
+  for (let offset = 0; offset < payloadStr.length; offset += CHUNK_SIZE_CHARS) {
+    chunks.push(payloadStr.slice(offset, offset + CHUNK_SIZE_CHARS));
+  }
+
+  // Write chunks in small batches (5 chunks ~3.5MB max per batch, well within Firestore 10MB batch cap)
+  const chunkBatchSize = 5;
+  for (let i = 0; i < chunks.length; i += chunkBatchSize) {
+    const batch = writeBatch(db);
+    for (let j = i; j < Math.min(i + chunkBatchSize, chunks.length); j++) {
+      const chunkId = `chunk_${j}`;
+      const chunkRef = doc(db, CLOUD_STATE_COLLECTION, targetDocId, 'chunks', chunkId);
+      batch.set(chunkRef, {
+        id: chunkId,
+        stateId: targetDocId,
+        businessId,
+        index: j,
+        data: chunks[j],
+        updatedAt,
+      });
+    }
+    await batch.commit();
+  }
+
+  await setDoc(
+    headerRef,
+    {
+      id: targetDocId,
+      businessId,
+      updatedAt,
+      payload: '',
+      chunkCount: chunks.length,
+    },
+    { merge: true }
+  );
+
+  // Best-effort cleanup of stale trailing chunks if payload shrunk
+  try {
+    const existingChunksSnap = await getDocs(collection(db, CLOUD_STATE_COLLECTION, targetDocId, 'chunks'));
+    const staleRefs = existingChunksSnap.docs
+      .filter((d) => {
+        const idx = Number(d.data()?.index);
+        return Number.isFinite(idx) && idx >= chunks.length;
+      })
+      .map((d) => d.ref);
+    for (let i = 0; i < staleRefs.length; i += 400) {
+      const delBatch = writeBatch(db);
+      staleRefs.slice(i, i + 400).forEach((ref) => delBatch.delete(ref));
+      await delBatch.commit();
+    }
+  } catch {
+    // Non-fatal chunk cleanup failure
+  }
+}
+
+async function readERPStatePayloadDoc(
+  targetDocId: string,
+  docData: Record<string, any>
+): Promise<ERPSharedData | null> {
+  const chunkCount = typeof docData.chunkCount === 'number' ? docData.chunkCount : 0;
+  if (chunkCount > 0) {
+    const chunksSnap = await getDocs(collection(db, CLOUD_STATE_COLLECTION, targetDocId, 'chunks'));
+    const chunkMap = new Map<number, string>();
+    chunksSnap.docs.forEach((d) => {
+      const dData = d.data();
+      if (typeof dData?.index === 'number' && typeof dData?.data === 'string') {
+        chunkMap.set(dData.index, dData.data);
+      }
+    });
+    const orderedParts: string[] = [];
+    for (let i = 0; i < chunkCount; i++) {
+      const part = chunkMap.get(i);
+      if (typeof part !== 'string') {
+        throw new Error(`Missing ERP state chunk ${i}/${chunkCount} for ${targetDocId}`);
+      }
+      orderedParts.push(part);
+    }
+    const assembled = orderedParts.join('');
+    return JSON.parse(assembled) as ERPSharedData;
+  }
+
+  if (typeof docData.payload === 'string' && docData.payload.length > 0) {
+    return JSON.parse(docData.payload) as ERPSharedData;
+  }
+
+  return null;
+}
+
+export async function flushQueuedEntityDeletionsToFirestore(options?: {
+  isRoot?: boolean;
+  accessProfile?: CloudUserAccessProfile | null;
+}): Promise<void> {
+  if (!auth.currentUser) return;
+  const queued = getQueuedCloudEntityDeletions();
+  if (queued.length === 0) return;
+
+  const isRoot = options?.isRoot ?? isCurrentFirebaseRootAdmin();
+  if (!isRoot && !auth.currentUser.emailVerified) return;
+
+  let accessProfile = options?.accessProfile;
+  if (!isRoot && accessProfile === undefined) {
+    accessProfile = await fetchCurrentUserAccessProfile();
+  }
+  if (!isRoot && (!accessProfile || !accessProfile.isActive)) return;
+
+  const perms = new Set(accessProfile?.permissions || []);
+  const canDeleteCollection = (colName: string): boolean => {
+    if (isRoot) return true;
+    switch (colName) {
+      case 'businesses':
+        return false; // Only root/platform admin can delete businesses in rules
+      case 'locations':
+        return perms.has('manage_locations');
+      case 'users':
+        return perms.has('manage_users');
+      case 'roles':
+        return perms.has('manage_roles');
+      case 'contacts':
+        return perms.has('manage_contacts') && (perms.has('manage_businesses') || perms.has('manage_settings'));
+      case 'products':
+      case 'categories':
+      case 'sub_categories':
+      case 'brands':
+      case 'units':
+      case 'variation_templates':
+        return perms.has('manage_products');
+      case 'purchases':
+        return perms.has('manage_purchases');
+      case 'sales':
+        return perms.has('manage_sales') && (perms.has('manage_businesses') || perms.has('manage_settings'));
+      case 'expenses':
+      case 'expense_categories':
+        return perms.has('manage_expenses');
+      case 'stock_adjustments':
+      case 'stock_transfers':
+      case 'stock_inventories':
+        return perms.has('adjust_stock');
+      case 'register_logs':
+        return perms.has('manage_businesses');
+      case 'barcode_settings':
+        return perms.has('manage_products') || perms.has('print_barcodes') || perms.has('manage_settings');
+      default:
+        return false;
+    }
+  };
+
+  const allowedEntries = queued.filter(
+    (entry) => VALID_ID_REGEX.test(entry.id) && canDeleteCollection(entry.collection)
+  );
+  if (allowedEntries.length === 0) return;
+
+  const processed: QueuedEntityDeletion[] = [];
+  const batchSize = 400;
+  for (let i = 0; i < allowedEntries.length; i += batchSize) {
+    const chunk = allowedEntries.slice(i, i + batchSize);
+    const batch = writeBatch(db);
+    chunk.forEach((entry) => {
+      batch.delete(doc(db, entry.collection, entry.id));
+    });
+    try {
+      await batch.commit();
+      processed.push(...chunk);
+    } catch {
+      // Fallback per-document delete so one unauthorized/missing doc doesn't block valid deletes
+      for (const entry of chunk) {
+        try {
+          const singleBatch = writeBatch(db);
+          singleBatch.delete(doc(db, entry.collection, entry.id));
+          await singleBatch.commit();
+          processed.push(entry);
+        } catch {
+          // Drop non-deletable legacy/unowned entries or retry later
+          processed.push(entry);
+        }
+      }
+    }
+  }
+
+  if (processed.length > 0) {
+    removeQueuedCloudEntityDeletions(processed);
+  }
+}
+
 async function saveERPStateToCloudInternal(
   state: ERPState | ERPSharedData,
   explicitUpdatedAt?: string,
@@ -353,64 +569,23 @@ async function saveERPStateToCloudInternal(
       path = `${CLOUD_STATE_COLLECTION}/${targetDocId}`;
       const tenantData = extractTenantSharedData(sanitizedShared, resolvedBusinessId);
       const payload = JSON.stringify(tenantData);
-      if (payload.length > 995000) {
-        console.warn(
-          `ERP cloud payload size (${payload.length} chars) exceeds Firestore 1MB limit; changes remain persisted locally.`
-        );
-        return { ok: false, skippedDueToSize: true, error: 'Payload > 1 Mo' };
-      }
-
-      await setDoc(
-        doc(db, CLOUD_STATE_COLLECTION, targetDocId),
-        {
-          id: targetDocId,
-          businessId: resolvedBusinessId,
-          updatedAt,
-          payload,
-        },
-        { merge: true }
-      );
+      await writeERPStatePayloadDoc(targetDocId, resolvedBusinessId, payload, updatedAt);
+      await flushQueuedEntityDeletionsToFirestore({ isRoot: false }).catch(() => {});
       return { ok: true };
     }
 
-    // Root Admin: save master_erp_state
+    // Root Admin: save master_erp_state (inline or chunked)
     const masterPayload = JSON.stringify(sanitizedShared);
-    if (masterPayload.length > 995000) {
-      console.warn(
-        `ERP cloud payload size (${masterPayload.length} chars) exceeds Firestore 1MB limit; changes remain persisted locally.`
-      );
-      return { ok: false, skippedDueToSize: true, error: 'Payload > 1 Mo' };
-    }
-
-    await setDoc(
-      doc(db, CLOUD_STATE_COLLECTION, CLOUD_MASTER_DOC_ID),
-      {
-        id: CLOUD_MASTER_DOC_ID,
-        businessId: resolvedBusinessId,
-        updatedAt,
-        payload: masterPayload,
-      },
-      { merge: true }
-    );
+    await writeERPStatePayloadDoc(CLOUD_MASTER_DOC_ID, resolvedBusinessId, masterPayload, updatedAt);
 
     // Best-effort tenant isolation mirror + RBAC access directory sync for all businesses
     for (const biz of sanitizedShared.businesses || []) {
       if (!biz?.id) continue;
       const tenantPayload = JSON.stringify(extractTenantSharedData(sanitizedShared, biz.id));
-      if (tenantPayload.length <= 995000) {
-        await setDoc(
-          doc(db, CLOUD_STATE_COLLECTION, biz.id),
-          {
-            id: biz.id,
-            businessId: biz.id,
-            updatedAt,
-            payload: tenantPayload,
-          },
-          { merge: true }
-        ).catch(() => {});
-      }
+      await writeERPStatePayloadDoc(biz.id, biz.id, tenantPayload, updatedAt).catch(() => {});
     }
     await syncUserAccessDirectory(sanitizedShared).catch(() => {});
+    await flushQueuedEntityDeletionsToFirestore({ isRoot: true }).catch(() => {});
 
     return { ok: true };
   } catch (err: any) {
@@ -423,7 +598,7 @@ async function saveERPStateToCloudInternal(
 
 /**
  * Save ERP Shared Data to Firebase Firestore.
- * - Root admin persists `master_erp_state`, mirrors active tenant `erp_state/{businessId}`, and updates `user_access`.
+ * - Root admin persists `master_erp_state` (inline or chunked), mirrors active tenant `erp_state/{businessId}`, and updates `user_access`.
  * - Non-root verified users persist ONLY their isolated tenant document `erp_state/{businessId}`.
  */
 export async function saveERPStateToCloud(
@@ -465,14 +640,16 @@ export async function loadERPStateFromCloudDetailed(
     const snap = await getDoc(doc(db, CLOUD_STATE_COLLECTION, targetDocId));
     if (snap.exists()) {
       const data = snap.data();
-      if (data && data.payload) {
-        const parsed = JSON.parse(data.payload) as ERPSharedData;
-        return {
-          status: 'found',
-          data: parsed,
-          updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
-          accessProfile,
-        };
+      if (data) {
+        const parsed = await readERPStatePayloadDoc(targetDocId, data);
+        if (parsed) {
+          return {
+            status: 'found',
+            data: parsed,
+            updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+            accessProfile,
+          };
+        }
       }
       return { status: 'missing', data: null, accessProfile };
     }
@@ -513,23 +690,28 @@ export function subscribeToERPStateCloud(
   const targetDocId = isRoot ? CLOUD_MASTER_DOC_ID : (preferredBusinessId || 'biz-1');
   const docRef = doc(db, CLOUD_STATE_COLLECTION, targetDocId);
   const path = `${CLOUD_STATE_COLLECTION}/${targetDocId}`;
+  let snapshotSeq = 0;
 
   const unsubscribe = onSnapshot(
     docRef,
     (snapshot) => {
+      // Ignore local optimistic write echoes while our own state update is being committed
+      if (snapshot.metadata.hasPendingWrites) return;
       if (snapshot.exists()) {
-        try {
-          const data = snapshot.data();
-          if (data && data.payload) {
-            const parsed = JSON.parse(data.payload);
+        const currentSeq = ++snapshotSeq;
+        const data = snapshot.data();
+        if (!data) return;
+        void readERPStatePayloadDoc(targetDocId, data)
+          .then((parsed) => {
+            if (currentSeq !== snapshotSeq || !parsed) return;
             onUpdate(
-              parsed as ERPSharedData,
+              parsed,
               typeof data.updatedAt === 'string' ? data.updatedAt : undefined
             );
-          }
-        } catch (parseErr) {
-          console.error('Failed to parse incoming cloud ERP state:', parseErr);
-        }
+          })
+          .catch((parseErr) => {
+            console.error('Failed to load/parse incoming cloud ERP state:', parseErr);
+          });
       }
     },
     (error) => {
@@ -622,11 +804,20 @@ export async function syncAllEntitiesToFirestore(
     const syncCollection = async (
       collectionName: string,
       items: Record<string, any>[],
-      label: string
+      label: string,
+      syncOpts?: {
+        reconcileDeletes?: boolean;
+        tenantField?: 'id' | 'businessId';
+        locationScoped?: boolean;
+        canDeleteDoc?: (docData: Record<string, any>) => boolean;
+      }
     ) => {
       const validItems = items.filter((item) => item && typeof item.id === 'string' && VALID_ID_REGEX.test(item.id));
-      if (validItems.length === 0) return;
-      if (onProgress) onProgress(`Synchronisation de la collection ${label} (${validItems.length} éléments)...`);
+      const validIdSet = new Set(validItems.map((it) => it.id));
+
+      if (validItems.length > 0) {
+        if (onProgress) onProgress(`Synchronisation de la collection ${label} (${validItems.length} éléments)...`);
+      }
 
       const batchSize = 400;
       for (let i = 0; i < validItems.length; i += batchSize) {
@@ -646,6 +837,49 @@ export async function syncAllEntitiesToFirestore(
         }
       }
       totalSynced += validItems.length;
+
+      // Reconcile deletions: remove cloud documents that no longer exist in local state
+      if (syncOpts?.reconcileDeletes !== false) {
+        try {
+          const colRef = collection(db, collectionName);
+          let existingSnap;
+          if (isRoot) {
+            existingSnap = await getDocs(colRef);
+          } else {
+            const tenantField = syncOpts?.tenantField || 'businessId';
+            const constraints: QueryConstraint[] = [where(tenantField, '==', activeBizId)];
+            if (syncOpts?.locationScoped && allowedLocIds && allowedLocIds.size > 0) {
+              const locList = Array.from(allowedLocIds).slice(0, 10);
+              const locField = collectionName === 'locations' ? 'id' : 'locationId';
+              constraints.push(
+                locList.length === 1 ? where(locField, '==', locList[0]) : where(locField, 'in', locList)
+              );
+            }
+            existingSnap = await getDocs(query(colRef, ...constraints));
+          }
+
+          const staleIds = existingSnap.docs
+            .filter((d) => {
+              if (validIdSet.has(d.id)) return false;
+              if (syncOpts?.canDeleteDoc && !syncOpts.canDeleteDoc(d.data())) return false;
+              return true;
+            })
+            .map((d) => d.id);
+
+          if (staleIds.length > 0 && onProgress) {
+            onProgress(`Suppression de ${staleIds.length} document(s) obsolète(s) dans ${label}...`);
+          }
+          for (let i = 0; i < staleIds.length; i += batchSize) {
+            const delBatch = writeBatch(db);
+            staleIds.slice(i, i + batchSize).forEach((staleId) => {
+              delBatch.delete(doc(db, collectionName, staleId));
+            });
+            await delBatch.commit();
+          }
+        } catch (delErr) {
+          console.warn(`Reconciliation delete warning on /${collectionName}:`, delErr);
+        }
+      }
     };
 
     const defaultUnitId =
@@ -674,7 +908,10 @@ export async function syncAllEntitiesToFirestore(
           ]
         )
       );
-      await syncCollection('businesses', syncableBusinesses, 'Entreprises');
+      await syncCollection('businesses', syncableBusinesses, 'Entreprises', {
+        tenantField: 'id',
+        reconcileDeletes: isRoot,
+      });
     }
 
     if (canSync(['manage_locations'])) {
@@ -694,7 +931,9 @@ export async function syncAllEntitiesToFirestore(
             ]
           )
         );
-      await syncCollection('locations', syncableLocations, 'Magasins & Emplacements');
+      await syncCollection('locations', syncableLocations, 'Magasins & Emplacements', {
+        locationScoped: true,
+      });
     }
 
     if (canSync(['manage_users'])) {
@@ -715,7 +954,10 @@ export async function syncAllEntitiesToFirestore(
           ]
         )
       );
-      await syncCollection('users', syncableUsers, 'Utilisateurs');
+      await syncCollection('users', syncableUsers, 'Utilisateurs', {
+        canDeleteDoc: (docData) =>
+          !docData?.firebaseUid || docData.firebaseUid !== auth.currentUser?.uid,
+      });
     }
 
     if (canSync(['manage_roles'])) {
@@ -733,7 +975,9 @@ export async function syncAllEntitiesToFirestore(
           ['id', 'businessId', 'name', 'isPredefined', 'description', 'permissions']
         )
       );
-      await syncCollection('roles', syncableRoles, 'Rôles & Permissions');
+      await syncCollection('roles', syncableRoles, 'Rôles & Permissions', {
+        canDeleteDoc: (docData) => isRoot || docData?.isPredefined !== true,
+      });
     }
 
     if (canSync(['manage_contacts'])) {
@@ -757,7 +1001,9 @@ export async function syncAllEntitiesToFirestore(
           ]
         )
       );
-      await syncCollection('contacts', syncableContacts, 'Contacts & Clients');
+      await syncCollection('contacts', syncableContacts, 'Contacts & Clients', {
+        reconcileDeletes: isRoot || canSync(['manage_businesses', 'manage_settings']),
+      });
     }
 
     if (canSync(['manage_products'])) {
@@ -895,7 +1141,9 @@ export async function syncAllEntitiesToFirestore(
             ]
           )
         );
-      await syncCollection('purchases', syncablePurchases, 'Achats & Commandes Fournisseurs');
+      await syncCollection('purchases', syncablePurchases, 'Achats & Commandes Fournisseurs', {
+        locationScoped: true,
+      });
     }
 
     if (canSync(['manage_sales'])) {
@@ -924,7 +1172,10 @@ export async function syncAllEntitiesToFirestore(
             ]
           )
         );
-      await syncCollection('sales', syncableSales, 'Ventes & Factures POS');
+      await syncCollection('sales', syncableSales, 'Ventes & Factures POS', {
+        locationScoped: true,
+        reconcileDeletes: isRoot || canSync(['manage_businesses', 'manage_settings']),
+      });
     }
 
     if (canSync(['manage_expenses'])) {
@@ -946,7 +1197,9 @@ export async function syncAllEntitiesToFirestore(
             ]
           )
         );
-      await syncCollection('expenses', syncableExpenses, 'Dépenses');
+      await syncCollection('expenses', syncableExpenses, 'Dépenses', {
+        locationScoped: true,
+      });
 
       const syncableExpCats = filterByTenant(state.expenseCategories).map((ec) =>
         pickAllowedFields(
@@ -982,7 +1235,9 @@ export async function syncAllEntitiesToFirestore(
             ]
           )
         );
-      await syncCollection('stock_adjustments', syncableAdj, 'Ajustements de stock');
+      await syncCollection('stock_adjustments', syncableAdj, 'Ajustements de stock', {
+        locationScoped: true,
+      });
 
       const syncableTrf = filterByTenant(state.stockTransfers || [])
         .filter((t) => canSyncLoc(t.fromLocationId) && t.fromLocationId !== t.toLocationId)
@@ -1038,7 +1293,9 @@ export async function syncAllEntitiesToFirestore(
             ]
           )
         );
-      await syncCollection('stock_inventories', syncableInv, 'Inventaires physiques');
+      await syncCollection('stock_inventories', syncableInv, 'Inventaires physiques', {
+        locationScoped: true,
+      });
     }
 
     if (canSync(['manage_settings', 'view_reports', 'manage_businesses'])) {
@@ -1068,7 +1325,10 @@ export async function syncAllEntitiesToFirestore(
             ]
           )
         );
-      await syncCollection('register_logs', syncableLogs, 'Sessions de caisse');
+      await syncCollection('register_logs', syncableLogs, 'Sessions de caisse', {
+        locationScoped: true,
+        reconcileDeletes: isRoot || canSync(['manage_businesses']),
+      });
     }
 
     if (canSync(['manage_products', 'print_barcodes', 'manage_settings'])) {

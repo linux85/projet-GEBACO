@@ -49,11 +49,22 @@ import {
 const STORAGE_KEY = 'erp_app_state_v1';
 const SESSION_STORAGE_KEY = 'erp_client_session_v1';
 const SYNC_META_KEY = 'erp_sync_meta_v1';
+const IDB_OVERFLOW_KEY = 'erp_idb_overflow_v1';
+const DELETED_QUEUE_KEY = 'erp_pending_deletions_v1';
+
+const IDB_NAME = 'gebaco_erp_persistence_v1';
+const IDB_STORE = 'kv';
+const IDB_STATE_KEY = 'erp_app_state_v1';
 
 export interface ERPSyncMetadata {
   hasPendingCloudSync: boolean;
   lastLocalMutationAt?: string;
   lastCloudSyncedAt?: string;
+}
+
+export interface QueuedEntityDeletion {
+  collection: string;
+  id: string;
 }
 
 export function getSyncMetadata(): ERPSyncMetadata {
@@ -93,14 +104,22 @@ export function markLocalDataModified(timestamp: string = new Date().toISOString
   }
 }
 
-export function markCloudSyncCompleted(cloudUpdatedAt?: string): void {
+export function markCloudSyncCompleted(cloudUpdatedAt?: string, syncedMutationAt?: string): void {
   try {
     const current = getSyncMetadata();
+    let keepPending = false;
+    if (syncedMutationAt && current.lastLocalMutationAt) {
+      const latestLocalMs = Date.parse(current.lastLocalMutationAt);
+      const syncedMs = Date.parse(syncedMutationAt);
+      if (Number.isFinite(latestLocalMs) && Number.isFinite(syncedMs) && latestLocalMs > syncedMs) {
+        keepPending = true;
+      }
+    }
     localStorage.setItem(
       SYNC_META_KEY,
       JSON.stringify({
         ...current,
-        hasPendingCloudSync: false,
+        hasPendingCloudSync: keepPending,
         lastCloudSyncedAt: cloudUpdatedAt || new Date().toISOString(),
       })
     );
@@ -115,6 +134,203 @@ export function clearSyncMetadata(): void {
   } catch {
     // Ignore
   }
+}
+
+export function hasIDBOverflowMarker(): boolean {
+  try {
+    return localStorage.getItem(IDB_OVERFLOW_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function getQueuedCloudEntityDeletions(): QueuedEntityDeletion[] {
+  try {
+    const raw = localStorage.getItem(DELETED_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is QueuedEntityDeletion =>
+        Boolean(x && typeof x.collection === 'string' && typeof x.id === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function queueCloudEntityDeletions(entries: QueuedEntityDeletion[]): void {
+  if (!entries || entries.length === 0) return;
+  try {
+    const current = getQueuedCloudEntityDeletions();
+    const map = new Map<string, QueuedEntityDeletion>();
+    for (const item of current) {
+      map.set(`${item.collection}:${item.id}`, item);
+    }
+    for (const item of entries) {
+      if (item && item.collection && item.id) {
+        map.set(`${item.collection}:${item.id}`, item);
+      }
+    }
+    const merged = Array.from(map.values()).slice(-5000);
+    localStorage.setItem(DELETED_QUEUE_KEY, JSON.stringify(merged));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function removeQueuedCloudEntityDeletions(entries: QueuedEntityDeletion[]): void {
+  if (!entries || entries.length === 0) return;
+  try {
+    const toRemove = new Set(entries.map((e) => `${e.collection}:${e.id}`));
+    const remaining = getQueuedCloudEntityDeletions().filter(
+      (e) => !toRemove.has(`${e.collection}:${e.id}`)
+    );
+    if (remaining.length === 0) {
+      localStorage.removeItem(DELETED_QUEUE_KEY);
+    } else {
+      localStorage.setItem(DELETED_QUEUE_KEY, JSON.stringify(remaining));
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function clearQueuedCloudEntityDeletions(): void {
+  try {
+    localStorage.removeItem(DELETED_QUEUE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+/* =========================================================================
+   INDEXEDDB HIGH-CAPACITY LOCAL STORAGE MIRROR (NO 5MB QUOTA LOSS)
+   ========================================================================= */
+
+interface IDBStoredPayload {
+  state: ERPState;
+  savedAt: number;
+}
+
+let idbWriteQueue: Promise<void> = Promise.resolve();
+
+function openERPIndexedDB(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function enqueueIDBWrite(payload: IDBStoredPayload): Promise<void> {
+  idbWriteQueue = idbWriteQueue
+    .then(async () => {
+      const db = await openERPIndexedDB();
+      if (!db) return;
+      await new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          const store = tx.objectStore(IDB_STORE);
+          store.put(payload, IDB_STATE_KEY);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            resolve();
+          };
+          tx.onabort = () => {
+            db.close();
+            resolve();
+          };
+        } catch {
+          try {
+            db.close();
+          } catch {}
+          resolve();
+        }
+      });
+    })
+    .catch(() => {});
+  return idbWriteQueue;
+}
+
+export async function loadERPStateFromIndexedDB(): Promise<{ state: ERPState; savedAt: number } | null> {
+  // Ensure any in-flight write in this session resolves first
+  await idbWriteQueue.catch(() => {});
+  const db = await openERPIndexedDB();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.get(IDB_STATE_KEY);
+      req.onsuccess = () => {
+        db.close();
+        const res = req.result;
+        if (res && typeof res === 'object' && res.state && typeof res.state === 'object') {
+          const session = getClientSession();
+          resolve({
+            state: normalizeERPState(res.state, session),
+            savedAt: typeof res.savedAt === 'number' ? res.savedAt : 0,
+          });
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      try {
+        db.close();
+      } catch {}
+      resolve(null);
+    }
+  });
+}
+
+export async function clearERPStateFromIndexedDB(): Promise<void> {
+  idbWriteQueue = idbWriteQueue
+    .then(async () => {
+      const db = await openERPIndexedDB();
+      if (!db) return;
+      await new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction(IDB_STORE, 'readwrite');
+          tx.objectStore(IDB_STORE).delete(IDB_STATE_KEY);
+          tx.oncomplete = () => {
+            db.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            db.close();
+            resolve();
+          };
+        } catch {
+          try {
+            db.close();
+          } catch {}
+          resolve();
+        }
+      });
+    })
+    .catch(() => {});
+  return idbWriteQueue;
 }
 
 export interface ERPClientSession {
@@ -367,35 +583,59 @@ export function getInitialERPState(): ERPState {
 }
 
 export function saveERPState(state: ERPState) {
+  saveClientSession({
+    currentBusinessId: state.currentBusinessId,
+    currentLocationId: state.currentLocationId,
+    currentUserId: state.currentUserId,
+    isAuthenticated: state.isAuthenticated,
+    language: state.language,
+  });
+
+  const sanitizedState: ERPState = {
+    ...state,
+    users: (state.users || []).map((u) => {
+      if (!u || typeof u !== 'object') return u;
+      const { passwordHash, ...rest } = u;
+      return {
+        ...rest,
+        hasPassword: Boolean(passwordHash || u.hasPassword),
+      };
+    }),
+  };
+
+  // Always persist lossless copy to IndexedDB (supports 10,000+ products cleanly)
+  void enqueueIDBWrite({
+    state: sanitizedState,
+    savedAt: Date.now(),
+  });
+
   try {
-    saveClientSession({
-      currentBusinessId: state.currentBusinessId,
-      currentLocationId: state.currentLocationId,
-      currentUserId: state.currentUserId,
-      isAuthenticated: state.isAuthenticated,
-      language: state.language,
-    });
-    const sanitizedState: ERPState = {
-      ...state,
-      users: (state.users || []).map((u) => {
-        if (!u || typeof u !== 'object') return u;
-        const { passwordHash, ...rest } = u;
-        return {
-          ...rest,
-          hasPassword: Boolean(passwordHash || u.hasPassword),
-        };
-      }),
-    };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizedState));
+    localStorage.removeItem(IDB_OVERFLOW_KEY);
   } catch (err) {
-    console.error('Failed to save ERP state to localStorage:', err);
+    // Critical: do NOT leave stale old sample data in localStorage when quota is exceeded;
+    // mark IndexedDB as authoritative overflow store so reload hydrates cleanly from IDB.
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.setItem(IDB_OVERFLOW_KEY, '1');
+    } catch {
+      // Ignore secondary storage errors
+    }
+    console.warn('localStorage quota exceeded; full state persisted in IndexedDB.', err);
   }
 }
 
 export function resetERPState(): ERPState {
-  localStorage.removeItem(STORAGE_KEY);
-  localStorage.removeItem(SESSION_STORAGE_KEY);
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+    localStorage.removeItem(IDB_OVERFLOW_KEY);
+  } catch {
+    // Ignore
+  }
   clearSyncMetadata();
+  clearQueuedCloudEntityDeletions();
+  void clearERPStateFromIndexedDB();
   const fresh = getInitialERPState();
   saveERPState(fresh);
   return fresh;
