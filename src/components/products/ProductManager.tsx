@@ -2835,7 +2835,7 @@ export const ProductManager: React.FC = () => {
                             if (!file) return;
                             setIsUploadingImage(true);
                             try {
-                              const dest = `produits/${Date.now()}_${file.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`;
+                              const dest = `businesses/${currentBusiness.id}/produits/${Date.now()}_${file.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`;
                               const url = await uploadFileToFirebaseStorage(file, dest);
                               setPImage(url);
                             } catch (err: any) {

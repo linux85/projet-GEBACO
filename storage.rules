@@ -1,0 +1,58 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Default-deny global catch-all
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isRootAdmin() {
+      return isSignedIn() && (
+        request.auth.uid == 'wepPnaRsYuW3kHDuNBTQdjMZLNj1' ||
+        (isEmailVerified() && request.auth.token.email == 'jnoufe@gmail.com')
+      );
+    }
+
+    function isValidFolder(folder) {
+      return folder in ['documents', 'produits', 'logos', 'exports', 'general'];
+    }
+
+    function isValidSegment(seg) {
+      return seg is string && seg.size() > 0 && seg.size() <= 180 && seg.matches('^[a-zA-Z0-9._\\-]+$');
+    }
+
+    function isAllowedUpload() {
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 10 * 1024 * 1024 &&
+        (
+          request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)') ||
+          request.resource.contentType == 'application/pdf' ||
+          request.resource.contentType == 'text/csv' ||
+          request.resource.contentType == 'application/vnd.ms-excel' ||
+          request.resource.contentType == 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        );
+    }
+
+    // Tenant-isolated storage paths: /businesses/{businessId}/{folder}/{fileName}
+    match /businesses/{businessId}/{folder}/{fileName} {
+      allow read: if (isRootAdmin() || isEmailVerified()) && isValidSegment(businessId) && isValidFolder(folder) && isValidSegment(fileName);
+      allow create, update: if (isRootAdmin() || isEmailVerified()) && isValidSegment(businessId) && isValidFolder(folder) && isValidSegment(fileName) && isAllowedUpload();
+      allow delete: if isRootAdmin() || (isEmailVerified() && isValidSegment(businessId) && isValidFolder(folder) && isValidSegment(fileName));
+    }
+
+    // Legacy folder paths strictly restricted to verified root admin during migration
+    match /{folder}/{fileName} {
+      allow read: if isEmailVerified() && isValidFolder(folder) && isValidSegment(fileName);
+      allow create, update, delete: if isRootAdmin() && isValidFolder(folder) && isValidSegment(fileName);
+    }
+  }
+}

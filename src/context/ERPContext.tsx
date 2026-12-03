@@ -15,6 +15,7 @@ import {
   saveERPStateToCloud,
   loadERPStateFromCloudDetailed,
   subscribeToERPStateCloud,
+  syncUserAccessDirectory,
   auth,
   beginFirebaseAuthAction,
   getFirebaseAuthEpoch,
@@ -343,10 +344,35 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
 
+      const isRootAccount = isFirebaseAdminAccount({
+        uid: auth.currentUser.uid,
+        email: auth.currentUser.email,
+      });
+
+      // Firestore rules require email_verified == true for non-root Firebase users
+      if (!isRootAccount && !auth.currentUser.emailVerified) {
+        setCloudSyncStatus('offline');
+        return;
+      }
+
+      let resolvedBizId = stateRef.current.currentBusinessId || 'biz-1';
+      let activeAccessProfile: Awaited<ReturnType<typeof loadERPStateFromCloudDetailed>>['accessProfile'] = null;
+
       try {
         setCloudSyncStatus('syncing');
-        const cloudResult = await loadERPStateFromCloudDetailed();
+        const cloudResult = await loadERPStateFromCloudDetailed(stateRef.current.currentBusinessId);
         if (cancelled) return;
+
+        activeAccessProfile = cloudResult.accessProfile || null;
+
+        if (!isRootAccount && activeAccessProfile && activeAccessProfile.isActive === false) {
+          logout('Votre compte a été désactivé par un administrateur.');
+          return;
+        }
+
+        if (!isRootAccount && activeAccessProfile?.businessId) {
+          resolvedBizId = activeAccessProfile.businessId;
+        }
 
         if (
           cloudResult.status === 'found' &&
@@ -366,7 +392,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           if (localIsNewer) {
             const nowIso = new Date().toISOString();
-            const saved = await saveERPStateToCloud(stateRef.current, nowIso);
+            const saved = await saveERPStateToCloud(stateRef.current, nowIso, {
+              businessId: resolvedBizId,
+            });
             if (!cancelled) {
               if (saved) {
                 markCloudSyncCompleted(nowIso);
@@ -384,20 +412,54 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               const validUserId = userStillExists
                 ? prev.currentUserId
                 : cloudData.users?.[0]?.id || prev.currentUserId;
-              const bizStillExists = cloudData.businesses?.some((b) => b.id === prev.currentBusinessId);
+
+              const pinnedBizId =
+                !isRootAccount && activeAccessProfile?.businessId
+                  ? activeAccessProfile.businessId
+                  : prev.currentBusinessId;
+              const bizStillExists = cloudData.businesses?.some((b) => b.id === pinnedBizId);
               const validBizId = bizStillExists
-                ? prev.currentBusinessId
-                : cloudData.businesses?.[0]?.id || prev.currentBusinessId;
+                ? pinnedBizId
+                : cloudData.businesses?.[0]?.id || pinnedBizId;
+
+              let validLocId = prev.currentLocationId;
+              if (
+                !isRootAccount &&
+                activeAccessProfile &&
+                Array.isArray(activeAccessProfile.locationIds) &&
+                activeAccessProfile.locationIds.length > 0 &&
+                !activeAccessProfile.locationIds.includes('all') &&
+                !activeAccessProfile.locationIds.includes(validLocId)
+              ) {
+                validLocId = activeAccessProfile.locationIds[0];
+              }
+
+              const syncedUsers =
+                !isRootAccount && activeAccessProfile && Array.isArray(cloudData.users)
+                  ? cloudData.users.map((u) =>
+                      u.id === validUserId ||
+                      (activeAccessProfile?.uid && u.firebaseUid === activeAccessProfile.uid)
+                        ? {
+                            ...u,
+                            businessId: activeAccessProfile.businessId || u.businessId,
+                            roleId: activeAccessProfile.roleId || u.roleId,
+                            locationIds: activeAccessProfile.locationIds || u.locationIds,
+                            isActive: activeAccessProfile.isActive,
+                          }
+                        : u
+                    )
+                  : cloudData.users;
 
               const merged = normalizeERPState(
                 {
                   ...prev,
                   ...cloudData,
+                  users: syncedUsers,
                 },
                 {
                   currentUserId: validUserId,
                   currentBusinessId: validBizId,
-                  currentLocationId: prev.currentLocationId,
+                  currentLocationId: validLocId,
                   isAuthenticated: prev.isAuthenticated,
                   language: prev.language,
                 }
@@ -410,17 +472,29 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setCloudSyncStatus('synced');
           }
         } else if (cloudResult.status === 'missing') {
-          // Only bootstrap Firestore when the cloud document genuinely does not exist yet
-          const nowIso = new Date().toISOString();
-          const saved = await saveERPStateToCloud(stateRef.current, nowIso);
-          if (!cancelled) {
-            if (saved) {
-              markCloudSyncCompleted(nowIso);
-              setLastCloudSyncTime(new Date());
-              setCloudSyncStatus('synced');
-            } else {
-              setCloudSyncStatus('error');
+          const canBootstrapCloud =
+            isRootAccount ||
+            Boolean(
+              activeAccessProfile &&
+                (activeAccessProfile.permissions.includes('manage_settings') ||
+                  activeAccessProfile.permissions.includes('manage_businesses'))
+            );
+          if (canBootstrapCloud) {
+            const nowIso = new Date().toISOString();
+            const saved = await saveERPStateToCloud(stateRef.current, nowIso, {
+              businessId: resolvedBizId,
+            });
+            if (!cancelled) {
+              if (saved) {
+                markCloudSyncCompleted(nowIso);
+                setLastCloudSyncTime(new Date());
+                setCloudSyncStatus('synced');
+              } else {
+                setCloudSyncStatus('error');
+              }
             }
+          } else if (!cancelled) {
+            setCloudSyncStatus('synced');
           }
         } else {
           // Read failed (network/permission): never overwrite Firestore with local state
@@ -436,53 +510,74 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (cancelled || !auth.currentUser) return;
 
       // Real-time listener for multi-device / multi-tab live sync
-      unsubscribeSnapshot = subscribeToERPStateCloud((incomingData, incomingUpdatedAt) => {
-        if (incomingData && incomingData.businesses && incomingData.businesses.length > 0) {
-          const syncMeta = getSyncMetadata();
-          const localMutationMs = syncMeta.lastLocalMutationAt
-            ? Date.parse(syncMeta.lastLocalMutationAt)
-            : 0;
-          const incomingMs = incomingUpdatedAt ? Date.parse(incomingUpdatedAt) : 0;
-          if (
-            syncMeta.hasPendingCloudSync &&
-            localMutationMs > 0 &&
-            (!incomingMs || localMutationMs > incomingMs)
-          ) {
-            return;
-          }
+      unsubscribeSnapshot = subscribeToERPStateCloud(
+        (incomingData, incomingUpdatedAt) => {
+          if (incomingData && incomingData.businesses && incomingData.businesses.length > 0) {
+            const syncMeta = getSyncMetadata();
+            const localMutationMs = syncMeta.lastLocalMutationAt
+              ? Date.parse(syncMeta.lastLocalMutationAt)
+              : 0;
+            const incomingMs = incomingUpdatedAt ? Date.parse(incomingUpdatedAt) : 0;
+            if (
+              syncMeta.hasPendingCloudSync &&
+              localMutationMs > 0 &&
+              (!incomingMs || localMutationMs > incomingMs)
+            ) {
+              return;
+            }
 
-          isSyncingFromCloud.current = true;
-          setState((prev) => {
-            const userStillExists = incomingData.users?.some((u) => u.id === prev.currentUserId);
-            const validUserId = userStillExists
-              ? prev.currentUserId
-              : incomingData.users?.[0]?.id || prev.currentUserId;
-            const bizStillExists = incomingData.businesses?.some((b) => b.id === prev.currentBusinessId);
-            const validBizId = bizStillExists
-              ? prev.currentBusinessId
-              : incomingData.businesses?.[0]?.id || prev.currentBusinessId;
+            isSyncingFromCloud.current = true;
+            setState((prev) => {
+              const userStillExists = incomingData.users?.some((u) => u.id === prev.currentUserId);
+              const validUserId = userStillExists
+                ? prev.currentUserId
+                : incomingData.users?.[0]?.id || prev.currentUserId;
 
-            const merged = normalizeERPState(
-              {
-                ...prev,
-                ...incomingData,
-              },
-              {
-                currentUserId: validUserId,
-                currentBusinessId: validBizId,
-                currentLocationId: prev.currentLocationId,
-                isAuthenticated: prev.isAuthenticated,
-                language: prev.language,
+              const pinnedBizId =
+                !isRootAccount && activeAccessProfile?.businessId
+                  ? activeAccessProfile.businessId
+                  : prev.currentBusinessId;
+              const bizStillExists = incomingData.businesses?.some((b) => b.id === pinnedBizId);
+              const validBizId = bizStillExists
+                ? pinnedBizId
+                : incomingData.businesses?.[0]?.id || pinnedBizId;
+
+              let validLocId = prev.currentLocationId;
+              if (
+                !isRootAccount &&
+                activeAccessProfile &&
+                Array.isArray(activeAccessProfile.locationIds) &&
+                activeAccessProfile.locationIds.length > 0 &&
+                !activeAccessProfile.locationIds.includes('all') &&
+                !activeAccessProfile.locationIds.includes(validLocId)
+              ) {
+                validLocId = activeAccessProfile.locationIds[0];
               }
-            );
-            saveERPState(merged);
-            return merged;
-          });
-          markCloudSyncCompleted(incomingUpdatedAt);
-          setLastCloudSyncTime(new Date());
-          setCloudSyncStatus('synced');
-        }
-      });
+
+              const merged = normalizeERPState(
+                {
+                  ...prev,
+                  ...incomingData,
+                },
+                {
+                  currentUserId: validUserId,
+                  currentBusinessId: validBizId,
+                  currentLocationId: validLocId,
+                  isAuthenticated: prev.isAuthenticated,
+                  language: prev.language,
+                }
+              );
+              saveERPState(merged);
+              return merged;
+            });
+            markCloudSyncCompleted(incomingUpdatedAt);
+            setLastCloudSyncTime(new Date());
+            setCloudSyncStatus('synced');
+          }
+        },
+        undefined,
+        resolvedBizId
+      );
       cloudSnapshotUnsubRef.current = unsubscribeSnapshot;
     }
 
@@ -539,7 +634,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       pendingCloudSaveTimerRef.current = null;
       try {
         const nowIso = new Date().toISOString();
-        const success = await saveERPStateToCloud(state, nowIso);
+        const success = await saveERPStateToCloud(state, nowIso, {
+          businessId: state.currentBusinessId,
+        });
         if (success) {
           markCloudSyncCompleted(nowIso);
           setLastCloudSyncTime(new Date());
@@ -570,7 +667,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       setCloudSyncStatus('syncing');
       const nowIso = new Date().toISOString();
-      saveERPStateToCloud(current, nowIso)
+      saveERPStateToCloud(current, nowIso, { businessId: current.currentBusinessId })
         .then((ok) => {
           if (ok) {
             markCloudSyncCompleted(nowIso);
@@ -592,7 +689,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveERPState(current);
         if (current.isAuthenticated && auth.currentUser && navigator.onLine && getSyncMetadata().hasPendingCloudSync) {
           const nowIso = new Date().toISOString();
-          void saveERPStateToCloud(current, nowIso).then((ok) => {
+          void saveERPStateToCloud(current, nowIso, { businessId: current.currentBusinessId }).then((ok) => {
             if (ok) markCloudSyncCompleted(nowIso);
           });
         }
@@ -619,7 +716,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCloudSyncStatus('syncing');
     try {
       const nowIso = new Date().toISOString();
-      const success = await saveERPStateToCloud(stateRef.current, nowIso);
+      const success = await saveERPStateToCloud(stateRef.current, nowIso, {
+        businessId: stateRef.current.currentBusinessId,
+      });
       if (success) {
         markCloudSyncCompleted(nowIso);
         setLastCloudSyncTime(new Date());
@@ -674,35 +773,53 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       phone: '+225 01 02 03 04',
     };
 
-  const currentRole =
-    (state.roles && state.roles.find((r) => r && r.id === currentUser.roleId)) ||
-    (state.roles && state.roles[0]) || {
-      id: 'role-admin',
-      name: 'Administrateur',
-      isPredefined: true,
-      description: 'Accès complet à toutes les fonctionnalités',
-      permissions: [
-        'manage_businesses',
-        'manage_locations',
-        'manage_users',
-        'manage_roles',
-        'view_contacts',
-        'manage_contacts',
-        'view_products',
-        'manage_products',
-        'view_purchases',
-        'manage_purchases',
-        'access_pos',
-        'view_sales',
-        'manage_sales',
-        'view_expenses',
-        'manage_expenses',
-        'view_reports',
-        'adjust_stock',
-        'print_barcodes',
-        'manage_settings',
-      ] as Role['permissions'],
-    };
+  // Determine if active session belongs to the Firebase administrator
+  const isFirebaseAdmin = Boolean(
+    firebaseAuthUid === FIREBASE_ADMIN_UID ||
+    auth.currentUser?.uid === FIREBASE_ADMIN_UID ||
+    currentUser?.firebaseUid === FIREBASE_ADMIN_UID ||
+    currentUser?.id === 'usr-firebase-admin' ||
+    currentUser?.email?.toLowerCase() === FIREBASE_ADMIN_EMAIL
+  );
+
+  const matchedRole = state.roles && state.roles.find((r) => r && r.id === currentUser.roleId);
+  const currentRole: Role =
+    matchedRole ||
+    (isFirebaseAdmin
+      ? {
+          id: 'role-admin',
+          name: 'Administrateur',
+          isPredefined: true,
+          description: 'Accès complet à toutes les fonctionnalités',
+          permissions: [
+            'manage_businesses',
+            'manage_locations',
+            'manage_users',
+            'manage_roles',
+            'view_contacts',
+            'manage_contacts',
+            'view_products',
+            'manage_products',
+            'view_purchases',
+            'manage_purchases',
+            'access_pos',
+            'view_sales',
+            'manage_sales',
+            'view_expenses',
+            'manage_expenses',
+            'view_reports',
+            'adjust_stock',
+            'print_barcodes',
+            'manage_settings',
+          ] as Role['permissions'],
+        }
+      : {
+          id: currentUser?.roleId || 'role-restricted',
+          name: 'Accès Restreint',
+          isPredefined: true,
+          description: 'Rôle restreint par défaut',
+          permissions: [],
+        });
 
   const { paymentAlerts, lowStockAlerts } = useMemo(
     () =>
@@ -722,23 +839,23 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ]
   );
 
-  // Determine if active session belongs to the Firebase administrator
-  const isFirebaseAdmin = Boolean(
-    firebaseAuthUid === FIREBASE_ADMIN_UID ||
-    auth.currentUser?.uid === FIREBASE_ADMIN_UID ||
-    currentUser?.firebaseUid === FIREBASE_ADMIN_UID ||
-    currentUser?.id === 'usr-firebase-admin' ||
-    currentUser?.email?.toLowerCase() === FIREBASE_ADMIN_EMAIL
-  );
-
   const hasPermission = (perm: Role['permissions'][number]) => {
     if (isFirebaseAdmin) return true;
-    if (!currentRole || !Array.isArray(currentRole.permissions)) return true;
+    if (currentUser?.isActive === false) return false;
+    if (!currentRole || !Array.isArray(currentRole.permissions)) return false;
     return currentRole.permissions.includes(perm);
   };
 
   // State mutators (local client session & shared entities)
   const setBusinessId = (id: string) => {
+    if (
+      !isFirebaseAdmin &&
+      currentUser?.businessId &&
+      id !== currentUser.businessId &&
+      !hasPermission('manage_businesses')
+    ) {
+      return;
+    }
     setState((prev) => {
       const next = { ...prev, currentBusinessId: id };
       saveERPState(next);
@@ -747,6 +864,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const setLocationId = (id: string) => {
+    if (
+      !isFirebaseAdmin &&
+      Array.isArray(currentUser?.locationIds) &&
+      currentUser.locationIds.length > 0 &&
+      !currentUser.locationIds.includes('all') &&
+      (id === 'all' || !currentUser.locationIds.includes(id))
+    ) {
+      return;
+    }
     setState((prev) => {
       const next = { ...prev, currentLocationId: id };
       saveERPState(next);
@@ -914,7 +1040,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         email: profile.email.trim(),
         firebaseUid: resolvedUid,
         roleId: isAdminAccount ? adminRole?.id || 'role-admin' : sessionRes.roleId || cashierRole?.id || 'role-cashier',
-        locationIds: ['all'],
+        locationIds: isAdminAccount ? ['all'] : [],
         phone: '',
         isActive: true,
         status: 'active',
@@ -1024,7 +1150,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           email: trimmedEmail,
           firebaseUid: resolvedFbUid,
           roleId: isAdminAccount ? adminRoleId : serverAuth.roleId || 'role-cashier',
-          locationIds: ['all'],
+          locationIds: isAdminAccount ? ['all'] : [],
           isActive: true,
           status: 'active',
         };
@@ -1139,7 +1265,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           (hadPendingTimer || getSyncMetadata().hasPendingCloudSync)
         ) {
           const nowIso = new Date().toISOString();
-          const ok = await saveERPStateToCloud(snapshotToFlush, nowIso);
+          const ok = await saveERPStateToCloud(snapshotToFlush, nowIso, {
+            businessId: snapshotToFlush.currentBusinessId,
+          });
           if (ok) {
             markCloudSyncCompleted(nowIso);
           }
@@ -1270,6 +1398,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addBusiness = (biz: Omit<Business, 'id' | 'createdAt'>) => {
+    if (!hasPermission('manage_businesses')) return;
     const newBiz: Business = {
       ...biz,
       id: `biz-${Date.now()}`,
@@ -1320,6 +1449,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateBusiness = (business: Business) => {
+    if (!hasPermission('manage_businesses')) return;
     setState((prev) => ({
       ...prev,
       businesses: prev.businesses.map((b) => (b.id === business.id ? business : b)),
@@ -1327,11 +1457,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addLocation = (location: Omit<BusinessLocation, 'id'>) => {
+    if (!hasPermission('manage_locations')) return;
     const newLoc: BusinessLocation = { ...location, id: `loc-${Date.now()}` };
     setState((prev) => ({ ...prev, locations: [...prev.locations, newLoc] }));
   };
 
   const updateLocation = (location: BusinessLocation) => {
+    if (!hasPermission('manage_locations')) return;
     setState((prev) => ({
       ...prev,
       locations: prev.locations.map((l) => (l.id === location.id ? location : l)),
@@ -1339,6 +1471,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteLocation = (locationId: string) => {
+    if (!hasPermission('manage_locations')) return;
     setState((prev) => {
       const remainingLocations = prev.locations.filter((l) => l.id !== locationId);
       const newLocId = prev.currentLocationId === locationId
@@ -1353,40 +1486,120 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addUser = (usr: Omit<User, 'id'> & { id?: string }): User => {
+    if (!hasPermission('manage_users')) {
+      throw new Error('Permission refusée : manage_users requis.');
+    }
+    if (!isFirebaseAdmin && usr.roleId === 'role-admin' && !hasPermission('manage_roles')) {
+      throw new Error('Permission refusée : attribution du rôle administrateur non autorisée.');
+    }
     const { passwordHash: _stripHash, ...safeUser } = usr;
-    const newUser: User = { ...safeUser, id: usr.id || `usr-${Date.now()}` };
-    setState((prev) => ({ ...prev, users: [...prev.users, newUser] }));
+    const targetBizId = isFirebaseAdmin
+      ? safeUser.businessId || currentBusiness.id
+      : currentUser.businessId || currentBusiness.id;
+    const newUser: User = {
+      ...safeUser,
+      businessId: targetBizId,
+      id: usr.id || `usr-${Date.now()}`,
+    };
+    setState((prev) => {
+      const next = { ...prev, users: [...prev.users, newUser] };
+      if (auth.currentUser && newUser.firebaseUid) {
+        void syncUserAccessDirectory(extractSharedERPData(next), targetBizId).catch(() => {});
+      }
+      return next;
+    });
     return newUser;
   };
 
   const updateUser = (usr: User) => {
+    if (!hasPermission('manage_users')) return;
     const { passwordHash: _stripHash, ...safeUser } = usr;
-    setState((prev) => ({
-      ...prev,
-      users: prev.users.map((u) => (u.id === safeUser.id ? safeUser : u)),
-    }));
+    if (
+      !isFirebaseAdmin &&
+      (safeUser.id === 'usr-firebase-admin' || safeUser.firebaseUid === FIREBASE_ADMIN_UID)
+    ) {
+      return;
+    }
+    if (!isFirebaseAdmin && safeUser.roleId === 'role-admin' && !hasPermission('manage_roles')) {
+      return;
+    }
+    setState((prev) => {
+      const existing = prev.users.find((u) => u.id === safeUser.id);
+      if (
+        !isFirebaseAdmin &&
+        existing &&
+        (existing.firebaseUid === FIREBASE_ADMIN_UID || existing.id === 'usr-firebase-admin')
+      ) {
+        return prev;
+      }
+      const nextUser: User = !isFirebaseAdmin
+        ? {
+            ...safeUser,
+            businessId: existing?.businessId || currentUser.businessId || safeUser.businessId,
+          }
+        : safeUser;
+      const next = {
+        ...prev,
+        users: prev.users.map((u) => (u.id === nextUser.id ? nextUser : u)),
+      };
+      if (auth.currentUser && nextUser.firebaseUid) {
+        void syncUserAccessDirectory(extractSharedERPData(next), nextUser.businessId).catch(() => {});
+      }
+      return next;
+    });
   };
 
   const deleteUser = (userId: string) => {
-    setState((prev) => ({
-      ...prev,
-      users: prev.users.filter((u) => u.id !== userId),
-    }));
+    if (!hasPermission('manage_users')) return;
+    if (userId === 'usr-firebase-admin' || userId === currentUser.id) return;
+    setState((prev) => {
+      const target = prev.users.find((u) => u.id === userId);
+      if (!isFirebaseAdmin && target?.firebaseUid === FIREBASE_ADMIN_UID) {
+        return prev;
+      }
+      return {
+        ...prev,
+        users: prev.users.filter((u) => u.id !== userId),
+      };
+    });
   };
 
   const addRole = (role: Omit<Role, 'id' | 'isPredefined'>) => {
-    const newRole: Role = { ...role, id: `role-${Date.now()}`, isPredefined: false };
+    if (!hasPermission('manage_roles')) return;
+    const sanitizedPerms = isFirebaseAdmin
+      ? role.permissions
+      : role.permissions.filter((p) => currentRole.permissions.includes(p));
+    const newRole: Role = {
+      ...role,
+      permissions: sanitizedPerms,
+      id: `role-${Date.now()}`,
+      isPredefined: false,
+    };
     setState((prev) => ({ ...prev, roles: [...prev.roles, newRole] }));
   };
 
   const updateRole = (role: Role) => {
-    setState((prev) => ({
-      ...prev,
-      roles: prev.roles.map((r) => (r.id === role.id ? role : r)),
-    }));
+    if (!hasPermission('manage_roles')) return;
+    if (!isFirebaseAdmin && role.id === 'role-admin') return;
+    const sanitizedPerms = isFirebaseAdmin
+      ? role.permissions
+      : role.permissions.filter((p) => currentRole.permissions.includes(p));
+    const sanitizedRole: Role = { ...role, permissions: sanitizedPerms };
+    setState((prev) => {
+      const next = {
+        ...prev,
+        roles: prev.roles.map((r) => (r.id === sanitizedRole.id ? sanitizedRole : r)),
+      };
+      if (auth.currentUser) {
+        void syncUserAccessDirectory(extractSharedERPData(next), currentBusiness.id).catch(() => {});
+      }
+      return next;
+    });
   };
 
   const deleteRole = (roleId: string) => {
+    if (!hasPermission('manage_roles')) return;
+    if (roleId === 'role-admin') return;
     setState((prev) => ({
       ...prev,
       roles: prev.roles.filter((r) => r.id !== roleId),
@@ -1394,6 +1607,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addContact = (contact: Omit<Contact, 'id' | 'currentBalance'>) => {
+    if (!hasPermission('manage_contacts')) return;
     const newContact: Contact = {
       ...contact,
       id: `cnt-${Date.now()}`,
@@ -1403,6 +1617,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateContact = (contact: Contact) => {
+    if (!hasPermission('manage_contacts')) return;
     setState((prev) => ({
       ...prev,
       contacts: prev.contacts.map((c) => (c.id === contact.id ? contact : c)),
@@ -1410,6 +1625,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteContact = (contactId: string) => {
+    if (!hasPermission('manage_contacts')) return;
     setState((prev) => ({
       ...prev,
       contacts: prev.contacts.filter((c) => c.id !== contactId),
@@ -1417,11 +1633,23 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addProduct = (product: Omit<Product, 'id'>) => {
+    if (!hasPermission('manage_products')) return;
     const newProduct: Product = { ...product, id: `prd-${Date.now()}` };
     setState((prev) => ({ ...prev, products: [...prev.products, newProduct] }));
   };
 
   const bulkImportProducts: ERPContextType['bulkImportProducts'] = (items, options) => {
+    if (!hasPermission('manage_products')) {
+      return {
+        inserted: 0,
+        updated: 0,
+        skipped: items.length,
+        categoriesCreated: 0,
+        brandsCreated: 0,
+        unitsCreated: 0,
+        totalUnitsImported: 0,
+      };
+    }
     const prev = stateRef.current;
     const bizId =
       (prev.businesses && prev.businesses.find((b) => b && b.id === prev.currentBusinessId))?.id ||
@@ -1723,6 +1951,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     replaceExistingGenerated = false,
   }) => {
     const prev = stateRef.current;
+    if (!hasPermission('manage_products')) {
+      return {
+        addedCount: 0,
+        removedCount: 0,
+        totalBusinessProducts: prev.products.filter((p) => p.businessId === prev.currentBusinessId).length,
+      };
+    }
     const bizId =
       (prev.businesses && prev.businesses.find((b) => b && b.id === prev.currentBusinessId))?.id ||
       prev.businesses?.[0]?.id ||
@@ -1793,6 +2028,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const clearGeneratedTestProducts = (): number => {
+    if (!hasPermission('manage_products')) return 0;
     const prev = stateRef.current;
     const bizId =
       (prev.businesses && prev.businesses.find((b) => b && b.id === prev.currentBusinessId))?.id ||
@@ -1822,6 +2058,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateProduct = (product: Product) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       products: prev.products.map((p) => (p.id === product.id ? product : p)),
@@ -1829,6 +2066,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteProduct = (id: string) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       products: prev.products.filter((p) => p.id !== id),
@@ -1836,6 +2074,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteProducts = (ids: string[]) => {
+    if (!hasPermission('manage_products')) return;
     if (!ids || ids.length === 0) return;
     const idSet = new Set(ids);
     setState((prev) => ({
@@ -1845,11 +2084,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addCategory = (cat: Omit<Category, 'id'>) => {
+    if (!hasPermission('manage_products')) return;
     const newCat: Category = { ...cat, id: `cat-${Date.now()}` };
     setState((prev) => ({ ...prev, categories: [...prev.categories, newCat] }));
   };
 
   const updateCategory = (category: Category) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       categories: prev.categories.map((c) => (c.id === category.id ? category : c)),
@@ -1857,6 +2098,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteCategory = (id: string) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       categories: prev.categories.filter((c) => c.id !== id),
@@ -1865,6 +2107,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addSubCategory = (subCat: Omit<SubCategory, 'id'>) => {
+    if (!hasPermission('manage_products')) return;
     const newSubCat: SubCategory = { ...subCat, id: `subcat-${Date.now()}` };
     setState((prev) => ({
       ...prev,
@@ -1873,6 +2116,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateSubCategory = (subCat: SubCategory) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       subCategories: (prev.subCategories || []).map((s) => (s.id === subCat.id ? subCat : s)),
@@ -1880,6 +2124,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteSubCategory = (id: string) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       subCategories: (prev.subCategories || []).filter((s) => s.id !== id),
@@ -1887,11 +2132,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addBrand = (brd: Omit<Brand, 'id'>) => {
+    if (!hasPermission('manage_products')) return;
     const newBrd: Brand = { ...brd, id: `brd-${Date.now()}` };
     setState((prev) => ({ ...prev, brands: [...prev.brands, newBrd] }));
   };
 
   const updateBrand = (brand: Brand) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       brands: prev.brands.map((b) => (b.id === brand.id ? brand : b)),
@@ -1899,6 +2146,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteBrand = (id: string) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       brands: prev.brands.filter((b) => b.id !== id),
@@ -1906,11 +2154,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addUnit = (unit: Omit<Unit, 'id'>) => {
+    if (!hasPermission('manage_products')) return;
     const newUnit: Unit = { ...unit, id: `unit-${Date.now()}` };
     setState((prev) => ({ ...prev, units: [...prev.units, newUnit] }));
   };
 
   const updateUnit = (unit: Unit) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       units: prev.units.map((u) => (u.id === unit.id ? unit : u)),
@@ -1918,6 +2168,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteUnit = (id: string) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       units: prev.units.filter((u) => u.id !== id),
@@ -1925,6 +2176,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addVariationTemplate = (tpl: Omit<VariationTemplate, 'id'>) => {
+    if (!hasPermission('manage_products')) return;
     const newTpl: VariationTemplate = { ...tpl, id: `var-tpl-${Date.now()}` };
     setState((prev) => ({
       ...prev,
@@ -1933,6 +2185,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateVariationTemplate = (tpl: VariationTemplate) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       variationTemplates: prev.variationTemplates.map((v) => (v.id === tpl.id ? tpl : v)),
@@ -1940,6 +2193,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteVariationTemplate = (id: string) => {
+    if (!hasPermission('manage_products')) return;
     setState((prev) => ({
       ...prev,
       variationTemplates: prev.variationTemplates.filter((v) => v.id !== id),
@@ -1947,6 +2201,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const recordPurchase = (purchase: Omit<Purchase, 'id'>) => {
+    if (!hasPermission('manage_purchases')) return;
     const newPurchase: Purchase = { ...purchase, id: `pur-${Date.now()}` };
     
     // Update supplier balance if due
@@ -1987,6 +2242,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updatePurchase = (updatedPurchase: Purchase) => {
+    if (!hasPermission('manage_purchases')) return;
     setState((prev) => {
       const oldPurchase = prev.purchases.find((p) => p.id === updatedPurchase.id);
       if (!oldPurchase) return prev;
@@ -2056,6 +2312,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deletePurchase = (purchaseId: string) => {
+    if (!hasPermission('manage_purchases')) return;
     setState((prev) => {
       const purchase = prev.purchases.find((p) => p.id === purchaseId);
       if (!purchase) return prev;
@@ -2100,6 +2357,17 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const bulkImportPurchases: ERPContextType['bulkImportPurchases'] = (orders, options) => {
+    if (!hasPermission('manage_purchases')) {
+      return {
+        created: 0,
+        updated: 0,
+        skipped: orders.length,
+        itemsImported: 0,
+        productsCreated: 0,
+        suppliersCreated: 0,
+        totalAmount: 0,
+      };
+    }
     const snap = stateRef.current;
     const bizId = snap.currentBusinessId || currentBusiness.id;
     const defaultProfitMargin = currentBusiness.defaultProfitMargin || 25;
@@ -2374,6 +2642,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const recordSale = (sale: Omit<Sale, 'id'>) => {
+    if (!hasPermission('manage_sales') && !hasPermission('access_pos')) return;
     const newSale: Sale = { ...sale, id: `sal-${Date.now()}` };
 
     setState((prev) => {
@@ -2414,6 +2683,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateSale = (updatedSale: Sale) => {
+    if (!hasPermission('manage_sales')) return;
     setState((prev) => {
       const oldSale = prev.sales.find((s) => s.id === updatedSale.id);
       if (!oldSale) return prev;
@@ -2496,6 +2766,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteSale = (saleId: string) => {
+    if (
+      !isFirebaseAdmin &&
+      !(hasPermission('manage_sales') && (hasPermission('manage_settings') || hasPermission('manage_businesses')))
+    ) {
+      return;
+    }
     setState((prev) => {
       const sale = prev.sales.find((s) => s.id === saleId);
       if (!sale) return prev;
@@ -2549,6 +2825,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     status: Sale['status'],
     paymentStatus: Sale['paymentStatus']
   ) => {
+    if (!hasPermission('manage_sales')) return;
     setState((prev) => {
       const existing = prev.sales.find((s) => s.id === saleId);
       if (!existing) return prev;
@@ -2615,11 +2892,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const recordExpense = (expense: Omit<Expense, 'id'>) => {
+    if (!hasPermission('manage_expenses')) return;
     const newExp: Expense = { ...expense, id: `exp-${Date.now()}` };
     setState((prev) => ({ ...prev, expenses: [newExp, ...prev.expenses] }));
   };
 
   const addExpenseCategory = (cat: Omit<ExpenseCategory, 'id'>) => {
+    if (!hasPermission('manage_expenses')) return;
     const newCat: ExpenseCategory = { ...cat, id: `exp-cat-${Date.now()}` };
     setState((prev) => ({
       ...prev,
@@ -2628,6 +2907,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const recordStockAdjustment = (adj: Omit<StockAdjustment, 'id'>) => {
+    if (!hasPermission('adjust_stock')) return;
     const newAdj: StockAdjustment = { ...adj, id: `adj-${Date.now()}` };
 
     setState((prev) => {
@@ -2667,6 +2947,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateStockAdjustment = (updatedAdj: StockAdjustment) => {
+    if (!hasPermission('adjust_stock')) return;
     setState((prev) => {
       const oldAdj = prev.stockAdjustments.find((a) => a.id === updatedAdj.id);
       if (!oldAdj) return prev;
@@ -2711,6 +2992,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteStockAdjustment = (adjId: string) => {
+    if (!hasPermission('adjust_stock')) return;
     setState((prev) => {
       const adj = prev.stockAdjustments.find((a) => a.id === adjId);
       if (!adj) return prev;
@@ -2746,6 +3028,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const recordStockTransfer = (transfer: Omit<StockTransfer, 'id'>) => {
+    if (!hasPermission('adjust_stock')) return;
     const newTrf: StockTransfer = { ...transfer, id: `trf-${Date.now()}` };
 
     setState((prev) => {
@@ -2782,6 +3065,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateStockTransfer = (updatedTrf: StockTransfer) => {
+    if (!hasPermission('adjust_stock')) return;
     setState((prev) => {
       const oldTrf = (prev.stockTransfers || []).find((t) => t.id === updatedTrf.id);
       if (!oldTrf) return prev;
@@ -2834,6 +3118,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteStockTransfer = (transferId: string) => {
+    if (!hasPermission('adjust_stock')) return;
     setState((prev) => {
       const trf = (prev.stockTransfers || []).find((t) => t.id === transferId);
       if (!trf) return prev;
@@ -2867,6 +3152,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Stock Physical Inventory Management
   const createStockInventory = (invData: Omit<StockInventory, 'id'>): StockInventory => {
+    if (!hasPermission('adjust_stock')) {
+      throw new Error('Permission refusée : adjust_stock requis.');
+    }
     const newId = `inv-${Date.now()}`;
     let items = invData.items || [];
 
@@ -2951,6 +3239,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateStockInventory = (updatedInv: StockInventory) => {
+    if (!hasPermission('adjust_stock')) return;
     // Recalculate item variances and aggregate inventory statistics
     const recalculatedItems = updatedInv.items.map((item) => {
       if (item.physicalQty !== null && item.physicalQty !== undefined) {
@@ -3009,6 +3298,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const reconcileStockInventory = (inventoryId: string) => {
+    if (!hasPermission('adjust_stock')) return;
     setState((prev) => {
       const inv = (prev.stockInventories || []).find((i) => i.id === inventoryId);
       if (!inv) return prev;
@@ -3102,6 +3392,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const cancelStockInventory = (inventoryId: string) => {
+    if (!hasPermission('adjust_stock')) return;
     setState((prev) => ({
       ...prev,
       stockInventories: (prev.stockInventories || []).map((i) =>
@@ -3111,6 +3402,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteStockInventory = (inventoryId: string) => {
+    if (!hasPermission('adjust_stock')) return;
     setState((prev) => ({
       ...prev,
       stockInventories: (prev.stockInventories || []).filter((i) => i.id !== inventoryId),
@@ -3118,18 +3410,23 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const openRegister = (initialCash: number) => {
+    if (!hasPermission('access_pos') && !hasPermission('manage_settings')) return;
+    const defaultBizLocId =
+      state.locations.find((l) => l.businessId === currentBusiness.id)?.id ||
+      state.locations[0]?.id ||
+      'loc-1';
     const newRegister: RegisterLog = {
       id: `reg-${Date.now()}`,
       businessId: currentBusiness.id,
-      locationId: state.currentLocationId === 'all' ? state.locations[0].id : state.currentLocationId,
+      locationId: state.currentLocationId === 'all' ? defaultBizLocId : state.currentLocationId,
       userId: currentUser.id,
       openedAt: new Date().toISOString(),
-      initialCash,
+      initialCash: Math.max(0, Number(initialCash) || 0),
       totalCashSales: 0,
       totalCardSales: 0,
       totalMobileSales: 0,
       totalExpenses: 0,
-      closingCashCalculated: initialCash,
+      closingCashCalculated: Math.max(0, Number(initialCash) || 0),
       status: 'open',
     };
 
@@ -3140,6 +3437,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const closeRegister = (actualCash: number, notes?: string) => {
+    if (
+      !isFirebaseAdmin &&
+      !hasPermission('manage_settings') &&
+      !hasPermission('view_reports') &&
+      !hasPermission('manage_businesses')
+    ) {
+      return;
+    }
+    const safeActualCash = Math.max(0, Number(actualCash) || 0);
     setState((prev) => {
       const openLog = prev.registerLogs.find(
         (r) => r.businessId === currentBusiness.id && r.status === 'open'
@@ -3151,7 +3457,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? {
               ...r,
               closedAt: new Date().toISOString(),
-              closingCashActual: actualCash,
+              closingCashActual: safeActualCash,
               notes,
               status: 'closed' as const,
             }
@@ -3163,6 +3469,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const resetAllData = () => {
+    if (!isFirebaseAdmin && !hasPermission('manage_settings')) return;
     const fresh = resetERPState();
     setState(fresh);
   };
@@ -3178,6 +3485,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const importDatabase = (jsonString: string): boolean => {
+    if (!isFirebaseAdmin && !hasPermission('manage_settings')) return false;
     try {
       const parsed = JSON.parse(jsonString);
       if (parsed && parsed.businesses && parsed.products) {

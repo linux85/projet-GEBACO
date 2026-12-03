@@ -10,10 +10,15 @@
         "logo": { "type": "string" },
         "currencySymbol": { "type": "string" },
         "currencyCode": { "type": "string" },
+        "currency": { "type": "string" },
         "timezone": { "type": "string" },
         "financialYearStartMonth": { "type": "number" },
         "defaultProfitMargin": { "type": "number" },
         "taxNumber": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
+        "address": { "type": "string" },
+        "skuPrefix": { "type": "string" },
         "createdAt": { "type": "string" }
       },
       "required": ["id", "name", "currencySymbol", "currencyCode"]
@@ -31,13 +36,15 @@
         "city": { "type": "string" },
         "country": { "type": "string" },
         "phone": { "type": "string" },
-        "email": { "type": "string" }
+        "email": { "type": "string" },
+        "invoiceLayout": { "type": "object" },
+        "isDefault": { "type": "boolean" }
       },
       "required": ["id", "businessId", "name", "code"]
     },
     "User": {
       "title": "User",
-      "description": "Utilisateurs du système ERP",
+      "description": "Utilisateurs du système ERP (sans données secrètes de mot de passe)",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -45,16 +52,34 @@
         "name": { "type": "string" },
         "email": { "type": "string" },
         "firebaseUid": { "type": "string" },
-        "passwordHash": { "type": "string" },
+        "hasPassword": { "type": "boolean" },
         "passwordUpdatedAt": { "type": "string" },
         "roleId": { "type": "string" },
         "locationIds": { "type": "array", "items": { "type": "string" } },
         "phone": { "type": "string" },
         "isActive": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
         "avatar": { "type": "string" },
         "twoFactorEnabled": { "type": "boolean" }
       },
-      "required": ["id", "name", "email", "roleId"]
+      "required": ["id", "businessId", "name", "email", "roleId"]
+    },
+    "UserAccess": {
+      "title": "UserAccess",
+      "description": "Table d'autorisation serveur RBAC & multi-tenant indexée par Firebase Auth UID",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "userId": { "type": "string" },
+        "businessId": { "type": "string" },
+        "email": { "type": "string" },
+        "roleId": { "type": "string" },
+        "permissions": { "type": "array", "items": { "type": "string" } },
+        "locationIds": { "type": "array", "items": { "type": "string" } },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "userId", "businessId", "roleId", "permissions", "locationIds", "isActive"]
     },
     "Role": {
       "title": "Role",
@@ -62,6 +87,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string" },
+        "businessId": { "type": "string" },
         "name": { "type": "string" },
         "isPredefined": { "type": "boolean" },
         "description": { "type": "string" },
@@ -106,11 +132,15 @@
         "subCategoryId": { "type": "string" },
         "unitId": { "type": "string" },
         "image": { "type": "string" },
+        "description": { "type": "string" },
         "alertQuantity": { "type": "number" },
         "taxRate": { "type": "number" },
         "purchasePrice": { "type": "number" },
         "profitMargin": { "type": "number" },
-        "sellingPrice": { "type": "number" }
+        "sellingPrice": { "type": "number" },
+        "locationStock": { "type": "object" },
+        "variations": { "type": "array" },
+        "variationTemplateId": { "type": "string" }
       },
       "required": ["id", "businessId", "name", "sku", "unitId", "sellingPrice"]
     },
@@ -138,6 +168,19 @@
       },
       "required": ["id", "businessId", "name"]
     },
+    "SubCategory": {
+      "title": "SubCategory",
+      "description": "Sous-catégories de produits liées à une catégorie",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "businessId": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "name": { "type": "string" },
+        "code": { "type": "string" }
+      },
+      "required": ["id", "businessId", "categoryId", "name"]
+    },
     "Unit": {
       "title": "Unit",
       "description": "Unités de mesure (pcs, kg, ctn, L)",
@@ -150,6 +193,18 @@
         "allowDecimal": { "type": "boolean" }
       },
       "required": ["id", "businessId", "name", "shortName"]
+    },
+    "VariationTemplate": {
+      "title": "VariationTemplate",
+      "description": "Modèles de variantes produits",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "businessId": { "type": "string" },
+        "name": { "type": "string" },
+        "values": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["id", "businessId", "name", "values"]
     },
     "Purchase": {
       "title": "Purchase",
@@ -165,6 +220,7 @@
         "paymentDueDate": { "type": "string" },
         "status": { "type": "string", "enum": ["received", "pending", "ordered"] },
         "paymentStatus": { "type": "string", "enum": ["paid", "due", "partial"] },
+        "items": { "type": "array" },
         "discountAmount": { "type": "number" },
         "taxAmount": { "type": "number" },
         "totalAmount": { "type": "number" },
@@ -188,7 +244,8 @@
         "saleDate": { "type": "string" },
         "status": { "type": "string", "enum": ["final", "draft", "quotation"] },
         "paymentStatus": { "type": "string", "enum": ["paid", "due", "partial"] },
-        "paymentMethod": { "type": "string" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "card", "mobile_money", "check", "bank_transfer"] },
+        "items": { "type": "array" },
         "discountAmount": { "type": "number" },
         "taxAmount": { "type": "number" },
         "totalAmount": { "type": "number" },
@@ -198,24 +255,6 @@
         "isExpress": { "type": "boolean" }
       },
       "required": ["id", "businessId", "locationId", "customerId", "invoiceNo", "totalAmount"]
-    },
-    "Expense": {
-      "title": "Expense",
-      "description": "Dépenses opérationnelles",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "businessId": { "type": "string" },
-        "locationId": { "type": "string" },
-        "categoryId": { "type": "string" },
-        "referenceNo": { "type": "string" },
-        "expenseDate": { "type": "string" },
-        "amount": { "type": "number" },
-        "paymentMethod": { "type": "string" },
-        "note": { "type": "string" },
-        "attachmentUrl": { "type": "string" }
-      },
-      "required": ["id", "businessId", "locationId", "categoryId", "referenceNo", "amount"]
     },
     "ExpenseCategory": {
       "title": "ExpenseCategory",
@@ -229,6 +268,24 @@
       },
       "required": ["id", "businessId", "name"]
     },
+    "Expense": {
+      "title": "Expense",
+      "description": "Dépenses opérationnelles",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "businessId": { "type": "string" },
+        "locationId": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "referenceNo": { "type": "string" },
+        "expenseDate": { "type": "string" },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "card", "mobile_money", "check", "bank_transfer"] },
+        "note": { "type": "string" },
+        "attachmentUrl": { "type": "string" }
+      },
+      "required": ["id", "businessId", "locationId", "categoryId", "referenceNo", "amount"]
+    },
     "StockAdjustment": {
       "title": "StockAdjustment",
       "description": "Ajustements manuels de stock (pertes, casse, périmé, corrections)",
@@ -239,8 +296,9 @@
         "locationId": { "type": "string" },
         "referenceNo": { "type": "string" },
         "date": { "type": "string" },
-        "type": { "type": "string" },
+        "type": { "type": "string", "enum": ["loss", "damage", "expired", "theft", "correction_add", "correction_sub"] },
         "productId": { "type": "string" },
+        "variationId": { "type": "string" },
         "quantity": { "type": "number" },
         "reason": { "type": "string" }
       },
@@ -258,9 +316,11 @@
         "fromLocationId": { "type": "string" },
         "toLocationId": { "type": "string" },
         "productId": { "type": "string" },
+        "variationId": { "type": "string" },
         "quantity": { "type": "number" },
-        "status": { "type": "string" },
-        "notes": { "type": "string" }
+        "status": { "type": "string", "enum": ["completed", "pending", "cancelled", "in_transit"] },
+        "notes": { "type": "string" },
+        "createdBy": { "type": "string" }
       },
       "required": ["id", "businessId", "referenceNo", "fromLocationId", "toLocationId", "productId", "quantity"]
     },
@@ -274,10 +334,20 @@
         "locationId": { "type": "string" },
         "referenceNo": { "type": "string" },
         "title": { "type": "string" },
-        "type": { "type": "string" },
-        "status": { "type": "string" },
+        "type": { "type": "string", "enum": ["full", "partial"] },
+        "categoryIds": { "type": "array", "items": { "type": "string" } },
+        "status": { "type": "string", "enum": ["draft", "in_progress", "completed", "cancelled"] },
         "startDate": { "type": "string" },
+        "completedDate": { "type": "string" },
         "countedBy": { "type": "string" },
+        "supervisedBy": { "type": "string" },
+        "notes": { "type": "string" },
+        "isBlindCount": { "type": "boolean" },
+        "items": { "type": "array" },
+        "totalTheoreticalQty": { "type": "number" },
+        "totalPhysicalQty": { "type": "number" },
+        "totalVarianceQty": { "type": "number" },
+        "totalVarianceCost": { "type": "number" },
         "accuracyRate": { "type": "number" }
       },
       "required": ["id", "businessId", "locationId", "referenceNo", "title", "status"]
@@ -294,9 +364,14 @@
         "openedAt": { "type": "string" },
         "closedAt": { "type": "string" },
         "initialCash": { "type": "number" },
+        "totalCashSales": { "type": "number" },
+        "totalCardSales": { "type": "number" },
+        "totalMobileSales": { "type": "number" },
+        "totalExpenses": { "type": "number" },
         "closingCashCalculated": { "type": "number" },
         "closingCashActual": { "type": "number" },
-        "status": { "type": "string" }
+        "notes": { "type": "string" },
+        "status": { "type": "string", "enum": ["open", "closed"] }
       },
       "required": ["id", "businessId", "locationId", "userId", "openedAt", "status"]
     },
@@ -310,13 +385,17 @@
         "name": { "type": "string" },
         "paperWidthMm": { "type": "number" },
         "paperHeightMm": { "type": "number" },
-        "labelsPerRow": { "type": "number" }
+        "labelsPerRow": { "type": "number" },
+        "showProductName": { "type": "boolean" },
+        "showPrice": { "type": "boolean" },
+        "showSku": { "type": "boolean" },
+        "showBusinessName": { "type": "boolean" }
       },
       "required": ["id", "businessId", "name"]
     },
     "ERPDatabaseState": {
       "title": "ERPDatabaseState",
-      "description": "État complet de la base de données ERP et de toutes les entités",
+      "description": "État persistant de l'ERP isolé par entreprise (ou maître pour super-admin)",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -328,7 +407,7 @@
     },
     "Admin": {
       "title": "Admin",
-      "description": "Comptes administrateurs autorisés dans Firebase",
+      "description": "Comptes super-administrateurs autorisés dans Firebase",
       "type": "object",
       "properties": {
         "uid": { "type": "string" },
@@ -341,11 +420,15 @@
   "firestore": {
     "/admins/{adminUid}": {
       "schema": "Admin",
-      "description": "Répertoire des administrateurs Firebase"
+      "description": "Répertoire des super-administrateurs Firebase"
     },
-    "/erp_state/{businessId}": {
+    "/user_access/{firebaseUid}": {
+      "schema": "UserAccess",
+      "description": "Mapping d'autorisation multi-tenant, magasins et permissions RBAC par UID Firebase"
+    },
+    "/erp_state/{stateId}": {
       "schema": "ERPDatabaseState",
-      "description": "État persistant de l'ERP et de ses modules pour chaque entreprise"
+      "description": "État persistant de l'ERP isolé par businessId (ou master_erp_state pour super-admin)"
     },
     "/businesses/{businessId}": {
       "schema": "Business",
@@ -379,9 +462,17 @@
       "schema": "Category",
       "description": "Catégories de produits"
     },
+    "/sub_categories/{subCategoryId}": {
+      "schema": "SubCategory",
+      "description": "Sous-catégories de produits"
+    },
     "/units/{unitId}": {
       "schema": "Unit",
       "description": "Unités de mesure"
+    },
+    "/variation_templates/{templateId}": {
+      "schema": "VariationTemplate",
+      "description": "Modèles de variantes produits"
     },
     "/purchases/{purchaseId}": {
       "schema": "Purchase",
@@ -394,6 +485,10 @@
     "/expenses/{expenseId}": {
       "schema": "Expense",
       "description": "Dépenses et charges"
+    },
+    "/expense_categories/{categoryId}": {
+      "schema": "ExpenseCategory",
+      "description": "Catégories de dépenses"
     },
     "/stock_adjustments/{adjustmentId}": {
       "schema": "StockAdjustment",

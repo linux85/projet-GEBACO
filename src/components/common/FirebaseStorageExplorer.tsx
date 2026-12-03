@@ -22,8 +22,8 @@ import {
   uploadFileToFirebaseStorage,
   deleteFileFromFirebaseStorage,
   listFilesInFirebaseStorage,
-  storage,
 } from '../../lib/firebase';
+import { useERP } from '../../context/ERPContext';
 import firebaseConfig from '../../../firebase-applet-config.json';
 
 interface StoredFileItem {
@@ -36,6 +36,7 @@ interface StoredFileItem {
 }
 
 export const FirebaseStorageExplorer: React.FC = () => {
+  const { currentBusiness } = useERP();
   const [selectedFolder, setSelectedFolder] = useState<string>('documents');
   const [files, setFiles] = useState<StoredFileItem[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -46,6 +47,9 @@ export const FirebaseStorageExplorer: React.FC = () => {
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [previewFile, setPreviewFile] = useState<StoredFileItem | null>(null);
 
+  const tenantPrefix = `businesses/${currentBusiness.id}`;
+  const getTenantFolderPath = (folderName: string) => `${tenantPrefix}/${folderName}`;
+
   const folders = [
     { id: 'documents', label: 'Documents & Factures', icon: FileText },
     { id: 'produits', label: 'Images Produits', icon: ImageIcon },
@@ -54,12 +58,12 @@ export const FirebaseStorageExplorer: React.FC = () => {
     { id: 'general', label: 'Fichiers Divers', icon: Folder },
   ];
 
-  // Fetch files in the selected folder
+  // Fetch files in the selected tenant-scoped folder
   const fetchFiles = async (folderName: string) => {
     setIsLoading(true);
     setErrorMessage('');
     try {
-      const items = await listFilesInFirebaseStorage(folderName);
+      const items = await listFilesInFirebaseStorage(getTenantFolderPath(folderName));
       setFiles(items);
     } catch (err: any) {
       console.error('Error fetching files from Firebase Storage:', err);
@@ -73,7 +77,7 @@ export const FirebaseStorageExplorer: React.FC = () => {
 
   useEffect(() => {
     fetchFiles(selectedFolder);
-  }, [selectedFolder]);
+  }, [selectedFolder, currentBusiness.id]);
 
   // Handle File Upload
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -88,10 +92,10 @@ export const FirebaseStorageExplorer: React.FC = () => {
 
     try {
       const sanitizedName = file.name.replace(/[^a-zA-Z0-9.-]/g, '_');
-      const destinationPath = `${selectedFolder}/${Date.now()}_${sanitizedName}`;
+      const destinationPath = `${getTenantFolderPath(selectedFolder)}/${Date.now()}_${sanitizedName}`;
 
       setUploadProgress(60);
-      const downloadUrl = await uploadFileToFirebaseStorage(file, destinationPath);
+      await uploadFileToFirebaseStorage(file, destinationPath);
       setUploadProgress(100);
 
       setUploadSuccessMessage(`Fichier "${file.name}" téléversé avec succès sur Firebase Storage !`);
@@ -277,7 +281,7 @@ export const FirebaseStorageExplorer: React.FC = () => {
             </div>
 
             <span className="text-[11px] text-slate-400 font-mono">
-              gs://{firebaseConfig.storageBucket}/{selectedFolder}
+              gs://{firebaseConfig.storageBucket}/{getTenantFolderPath(selectedFolder)}
             </span>
           </div>
 
