@@ -149,6 +149,11 @@ export const UserManager: React.FC = () => {
 
     const trimmedName = uName.trim();
     const trimmedEmail = uEmail.trim();
+    const targetRole =
+      businessRoles.find((r) => r.id === uRoleId) ||
+      businessRoles.find((r) => r.id === 'role-cashier') ||
+      businessRoles[0];
+    const resolvedRoleId = targetRole?.id || 'role-cashier';
 
     if (!trimmedName || !trimmedEmail) {
       setUserFormError('Veuillez renseigner le nom complet et l’adresse email.');
@@ -174,19 +179,20 @@ export const UserManager: React.FC = () => {
     try {
       const now = new Date().toISOString();
       const newUserId = `usr-${Date.now()}`;
-      const payload = {
+      const basePayload = {
         userId: newUserId,
         email: trimmedEmail,
         name: trimmedName,
         businessId: currentBusiness.id,
-        roleId: uRoleId,
+        roleId: resolvedRoleId,
         locationIds: uLocationId ? [uLocationId] : [],
+        permissions: targetRole?.permissions || [],
         isActive: true,
         password: uPassword,
       };
 
       await auth.authStateReady().catch(() => {});
-      let serverSave = await saveUserCredentialOnServer(payload, {
+      let serverSave = await saveUserCredentialOnServer(basePayload, {
         skipExpiredNotify: Boolean(auth.currentUser),
       });
 
@@ -196,7 +202,7 @@ export const UserManager: React.FC = () => {
         if (fbToken) {
           const recreated = await createServerSession({ firebaseIdToken: fbToken });
           if (recreated.ok) {
-            serverSave = await saveUserCredentialOnServer(payload);
+            serverSave = await saveUserCredentialOnServer(basePayload);
           }
         }
       }
@@ -210,6 +216,23 @@ export const UserManager: React.FC = () => {
 
       const fbProvision = await provisionFirebaseUserWithPassword(trimmedEmail, uPassword);
 
+      if (fbProvision.ok && fbProvision.uid && !serverSave.apiUnavailable) {
+        await saveUserCredentialOnServer(
+          {
+            userId: newUserId,
+            email: trimmedEmail,
+            name: trimmedName,
+            businessId: currentBusiness.id,
+            roleId: resolvedRoleId,
+            locationIds: uLocationId ? [uLocationId] : [],
+            permissions: targetRole?.permissions || [],
+            isActive: true,
+            firebaseUid: fbProvision.uid,
+          },
+          { skipExpiredNotify: true }
+        );
+      }
+
       if (serverSave.apiUnavailable && !fbProvision.ok) {
         if (fbProvision.reason === 'auth/email-already-in-use') {
           addUser({
@@ -219,7 +242,7 @@ export const UserManager: React.FC = () => {
             email: trimmedEmail,
             hasPassword: true,
             passwordUpdatedAt: now,
-            roleId: uRoleId,
+            roleId: resolvedRoleId,
             locationIds: uLocationId ? [uLocationId] : [],
             isActive: true,
             status: 'active',
@@ -260,7 +283,7 @@ export const UserManager: React.FC = () => {
         firebaseUid: fbProvision.uid,
         hasPassword: true,
         passwordUpdatedAt: serverSave.passwordUpdatedAt || now,
-        roleId: uRoleId,
+        roleId: resolvedRoleId,
         locationIds: uLocationId ? [uLocationId] : [],
         isActive: true,
         status: 'active',
@@ -328,6 +351,9 @@ export const UserManager: React.FC = () => {
 
     setIsSavingUser(true);
     try {
+      const targetRole =
+        businessRoles.find((r) => r.id === editURoleId) ||
+        state.roles.find((r) => r.id === editURoleId);
       const payload = {
         userId: editingUser.id,
         email: trimmedEmail,
@@ -335,6 +361,7 @@ export const UserManager: React.FC = () => {
         businessId: editingUser.businessId,
         roleId: editURoleId,
         locationIds: editULocationId ? [editULocationId] : [],
+        permissions: targetRole?.permissions,
         isActive: editUIsActive,
         firebaseUid: editingUser.firebaseUid,
         password: editUPassword || undefined,
@@ -369,6 +396,16 @@ export const UserManager: React.FC = () => {
         const fbProvision = await provisionFirebaseUserWithPassword(trimmedEmail, editUPassword);
         if (fbProvision.ok && fbProvision.uid) {
           provisionedUid = fbProvision.uid;
+          if (!serverSave.apiUnavailable && fbProvision.uid !== editingUser.firebaseUid) {
+            await saveUserCredentialOnServer(
+              {
+                ...payload,
+                password: undefined,
+                firebaseUid: fbProvision.uid,
+              },
+              { skipExpiredNotify: true }
+            );
+          }
         } else if (serverSave.apiUnavailable && fbProvision.reason === 'auth/email-already-in-use') {
           resetEmailSent = await sendPasswordResetEmail(auth, trimmedEmail)
             .then(() => true)
@@ -574,6 +611,13 @@ export const UserManager: React.FC = () => {
               setUEmail('');
               setUPassword('');
               setShowUPassword(false);
+              setURoleId(
+                businessRoles.find((r) => r.id === 'role-cashier')?.id ||
+                  businessRoles[0]?.id ||
+                  'role-cashier'
+              );
+              const firstBizLoc = state.locations.find((l) => l.businessId === currentBusiness.id);
+              setULocationId(firstBizLoc?.id || '');
               setUserFormError(null);
               setShowAddUserModal(true);
             }}

@@ -75,6 +75,7 @@ function isFirebaseAdminIdentity(uid?: string | null, email?: string | null): bo
 
 interface ServerRoleRecord {
   id: string;
+  businessId?: string;
   name: string;
   isPredefined: boolean;
   permissions: string[];
@@ -88,6 +89,7 @@ interface ServerUserRecord {
   firebaseUid?: string;
   roleId: string;
   locationIds: string[];
+  permissions?: string[];
   isActive: boolean;
   passwordHash?: string;
   passwordUpdatedAt?: string;
@@ -98,8 +100,10 @@ interface SessionRecord {
   userId: string;
   firebaseUid?: string;
   email: string;
+  name?: string;
   roleId: string;
   businessId: string;
+  locationIds: string[];
   permissions: string[];
   createdAt: number;
   lastActivity: number;
@@ -192,12 +196,91 @@ const serverUsersByEmail = new Map<string, ServerUserRecord>([
       businessId: 'biz-1',
       name: 'Administrateur Firebase',
       email: ADMIN_DEFAULT_EMAIL,
+      firebaseUid: FIREBASE_ADMIN_UID,
       roleId: 'role-admin',
-      locationIds: [],
+      locationIds: ['all'],
       isActive: true,
     },
   ],
 ]);
+
+const DIRECTORY_DATA_DIR = path.resolve(__dirname, '.data');
+const DIRECTORY_FILE_PATH = path.join(DIRECTORY_DATA_DIR, 'auth-directory.json');
+
+function loadDirectoryFromDisk(): void {
+  try {
+    if (!fs.existsSync(DIRECTORY_FILE_PATH)) return;
+    const raw = fs.readFileSync(DIRECTORY_FILE_PATH, 'utf8');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+
+    if (Array.isArray(parsed?.roles)) {
+      for (const r of parsed.roles) {
+        if (!r || typeof r.id !== 'string' || !Array.isArray(r.permissions)) continue;
+        const existing = serverRolesById.get(r.id);
+        if (existing?.isPredefined) continue;
+        serverRolesById.set(r.id, {
+          id: r.id,
+          businessId: typeof r.businessId === 'string' ? r.businessId : undefined,
+          name: String(r.name || r.id),
+          isPredefined: Boolean(r.isPredefined),
+          permissions: r.permissions.filter((p: unknown): p is string => typeof p === 'string'),
+        });
+      }
+    }
+
+    if (Array.isArray(parsed?.users)) {
+      for (const u of parsed.users) {
+        if (!u || typeof u.email !== 'string' || typeof u.id !== 'string') continue;
+        const emailKey = u.email.trim().toLowerCase();
+        if (!emailKey) continue;
+        const fbUid = typeof u.firebaseUid === 'string' ? u.firebaseUid : undefined;
+        const isFbAdmin = isFirebaseAdminIdentity(fbUid, emailKey) || u.id === 'usr-firebase-admin';
+        serverUsersByEmail.set(emailKey, {
+          id: u.id,
+          businessId: typeof u.businessId === 'string' && u.businessId ? u.businessId : 'biz-1',
+          name: String(u.name || emailKey),
+          email: emailKey,
+          firebaseUid: fbUid || (isFbAdmin ? FIREBASE_ADMIN_UID : undefined),
+          roleId: isFbAdmin ? 'role-admin' : String(u.roleId || 'role-cashier'),
+          locationIds: Array.isArray(u.locationIds)
+            ? u.locationIds.filter((l: unknown): l is string => typeof l === 'string')
+            : [],
+          permissions: Array.isArray(u.permissions)
+            ? u.permissions.filter((p: unknown): p is string => typeof p === 'string')
+            : undefined,
+          isActive: isFbAdmin ? true : u.isActive !== false,
+          passwordHash: typeof u.passwordHash === 'string' ? u.passwordHash : undefined,
+          passwordUpdatedAt: typeof u.passwordUpdatedAt === 'string' ? u.passwordUpdatedAt : undefined,
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load persisted auth directory from disk:', err);
+  }
+}
+
+function saveDirectoryToDisk(): void {
+  try {
+    fs.mkdirSync(DIRECTORY_DATA_DIR, { recursive: true });
+    const payload = JSON.stringify(
+      {
+        updatedAt: new Date().toISOString(),
+        roles: Array.from(serverRolesById.values()),
+        users: Array.from(serverUsersByEmail.values()),
+      },
+      null,
+      2
+    );
+    const tmpPath = `${DIRECTORY_FILE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, DIRECTORY_FILE_PATH);
+  } catch (err) {
+    console.warn('Could not persist auth directory to disk:', err);
+  }
+}
+
+loadDirectoryFromDisk();
 
 // =========================================================================
 // SERVER-SIDE PASSWORD HASHING (crypto.scrypt + legacy PBKDF2 compatibility)
@@ -319,6 +402,201 @@ function readFirestoreBool(field: any): boolean | undefined {
   return typeof field?.booleanValue === 'boolean' ? field.booleanValue : undefined;
 }
 
+function readFirestoreNumber(field: any): number | undefined {
+  if (typeof field?.integerValue === 'string' || typeof field?.integerValue === 'number') {
+    const n = Number(field.integerValue);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  if (typeof field?.doubleValue === 'number') {
+    return Number.isFinite(field.doubleValue) ? field.doubleValue : undefined;
+  }
+  return undefined;
+}
+
+function readFirestoreStringArray(field: any): string[] {
+  const values = field?.arrayValue?.values;
+  if (!Array.isArray(values)) return [];
+  return values
+    .map((v: any) => readFirestoreString(v))
+    .filter((s: unknown): s is string => typeof s === 'string' && s.length > 0);
+}
+
+interface FirestoreUserAccessInfo {
+  uid: string;
+  userId?: string;
+  businessId?: string;
+  email?: string;
+  roleId?: string;
+  permissions: string[];
+  locationIds: string[];
+  isActive: boolean;
+}
+
+async function fetchUserAccessFromFirestoreWithToken(
+  uid: string,
+  idToken: string
+): Promise<FirestoreUserAccessInfo | null> {
+  if (!uid || !idToken) return null;
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    try {
+      const res = await fetch(`${getFirestoreBaseUrl()}/user_access/${encodeURIComponent(uid)}`, {
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const docJson = (await res.json()) as any;
+      const fields = docJson?.fields;
+      if (!fields) return null;
+      return {
+        uid: readFirestoreString(fields.uid) || uid,
+        userId: readFirestoreString(fields.userId),
+        businessId: readFirestoreString(fields.businessId),
+        email: readFirestoreString(fields.email)?.trim().toLowerCase(),
+        roleId: readFirestoreString(fields.roleId),
+        permissions: readFirestoreStringArray(fields.permissions),
+        locationIds: readFirestoreStringArray(fields.locationIds),
+        isActive: readFirestoreBool(fields.isActive) !== false,
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch {
+    return null;
+  }
+}
+
+function ingestDirectoryPayload(parsed: any): void {
+  if (!parsed || typeof parsed !== 'object') return;
+  let dirty = false;
+
+  if (Array.isArray(parsed.roles)) {
+    for (const r of parsed.roles) {
+      if (r && typeof r.id === 'string' && Array.isArray(r.permissions)) {
+        const existing = serverRolesById.get(r.id);
+        if (!existing?.isPredefined) {
+          serverRolesById.set(r.id, {
+            id: r.id,
+            businessId: typeof r.businessId === 'string' ? r.businessId : existing?.businessId,
+            name: String(r.name || r.id),
+            isPredefined: Boolean(r.isPredefined),
+            permissions: r.permissions.filter((p: unknown): p is string => typeof p === 'string'),
+          });
+          dirty = true;
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(parsed.users)) {
+    for (const u of parsed.users) {
+      if (u && typeof u.email === 'string' && typeof u.id === 'string') {
+        const emailKey = u.email.trim().toLowerCase();
+        if (!emailKey) continue;
+        const existing = serverUsersByEmail.get(emailKey);
+        const resolvedHash =
+          existing?.passwordHash?.startsWith('scrypt$')
+            ? existing.passwordHash
+            : typeof u.passwordHash === 'string'
+            ? u.passwordHash
+            : existing?.passwordHash;
+
+        const fbUid = typeof u.firebaseUid === 'string' ? u.firebaseUid : existing?.firebaseUid;
+        const isFbAdmin = isFirebaseAdminIdentity(fbUid, emailKey) || u.id === 'usr-firebase-admin';
+        const roleId = isFbAdmin ? 'role-admin' : String(u.roleId || existing?.roleId || 'role-cashier');
+        const rolePermissions = serverRolesById.get(roleId)?.permissions;
+
+        serverUsersByEmail.set(emailKey, {
+          id: u.id,
+          businessId: String(u.businessId || existing?.businessId || 'biz-1'),
+          name: String(u.name || existing?.name || emailKey),
+          email: emailKey,
+          firebaseUid: fbUid,
+          roleId,
+          locationIds: Array.isArray(u.locationIds)
+            ? u.locationIds.filter((l: unknown): l is string => typeof l === 'string')
+            : existing?.locationIds || [],
+          permissions: rolePermissions || existing?.permissions,
+          isActive: isFbAdmin ? true : u.isActive !== false,
+          passwordHash: resolvedHash,
+          passwordUpdatedAt: u.passwordUpdatedAt || existing?.passwordUpdatedAt,
+        });
+        dirty = true;
+      }
+    }
+  }
+
+  if (dirty) {
+    saveDirectoryToDisk();
+  }
+}
+
+async function fetchTenantErpStateWithToken(
+  businessId: string,
+  idToken: string
+): Promise<boolean> {
+  if (!businessId || !idToken) return false;
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3500);
+    try {
+      const headers = { Authorization: `Bearer ${idToken}` };
+      const res = await fetch(
+        `${getFirestoreBaseUrl()}/erp_state/${encodeURIComponent(businessId)}`,
+        { headers, signal: controller.signal }
+      );
+      if (!res.ok) return false;
+      const stateDoc = (await res.json()) as any;
+      const fields = stateDoc?.fields;
+      if (!fields) return false;
+
+      const chunkCount = readFirestoreNumber(fields.chunkCount) || 0;
+      let payloadStr = readFirestoreString(fields.payload) || '';
+
+      if (chunkCount > 0) {
+        const chunksRes = await fetch(
+          `${getFirestoreBaseUrl()}/erp_state/${encodeURIComponent(businessId)}/chunks?pageSize=200`,
+          { headers, signal: controller.signal }
+        );
+        if (chunksRes.ok) {
+          const chunksJson = (await chunksRes.json()) as any;
+          const chunkMap = new Map<number, string>();
+          if (Array.isArray(chunksJson?.documents)) {
+            for (const cDoc of chunksJson.documents) {
+              const idx = readFirestoreNumber(cDoc?.fields?.index);
+              const data = readFirestoreString(cDoc?.fields?.data);
+              if (typeof idx === 'number' && typeof data === 'string') {
+                chunkMap.set(idx, data);
+              }
+            }
+          }
+          const ordered: string[] = [];
+          for (let i = 0; i < chunkCount; i++) {
+            const part = chunkMap.get(i);
+            if (typeof part !== 'string') break;
+            ordered.push(part);
+          }
+          if (ordered.length === chunkCount) {
+            payloadStr = ordered.join('');
+          }
+        }
+      }
+
+      if (!payloadStr) return false;
+      const parsed = JSON.parse(payloadStr);
+      ingestDirectoryPayload(parsed);
+      return true;
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch {
+    return false;
+  }
+}
+
 let lastDirectorySyncAt = 0;
 
 async function syncDirectoryFromFirestore(force = false): Promise<void> {
@@ -331,7 +609,6 @@ async function syncDirectoryFromFirestore(force = false): Promise<void> {
     const timeout = setTimeout(() => controller.abort(), 3000);
 
     try {
-      // 1. Load roles & users from master_erp_state
       const masterRes = await fetch(`${getFirestoreBaseUrl()}/erp_state/master_erp_state`, {
         signal: controller.signal,
       });
@@ -339,63 +616,17 @@ async function syncDirectoryFromFirestore(force = false): Promise<void> {
         const masterDoc = (await masterRes.json()) as any;
         const payloadStr = readFirestoreString(masterDoc?.fields?.payload);
         if (payloadStr) {
-          const parsed = JSON.parse(payloadStr);
-          if (Array.isArray(parsed?.roles)) {
-            for (const r of parsed.roles) {
-              if (r && typeof r.id === 'string' && Array.isArray(r.permissions)) {
-                const existing = serverRolesById.get(r.id);
-                if (!existing?.isPredefined) {
-                  serverRolesById.set(r.id, {
-                    id: r.id,
-                    name: String(r.name || r.id),
-                    isPredefined: Boolean(r.isPredefined),
-                    permissions: r.permissions.filter((p: unknown) => typeof p === 'string'),
-                  });
-                }
-              }
-            }
-          }
-
-          if (Array.isArray(parsed?.users)) {
-            for (const u of parsed.users) {
-              if (u && typeof u.email === 'string' && typeof u.id === 'string') {
-                const emailKey = u.email.trim().toLowerCase();
-                const existing = serverUsersByEmail.get(emailKey);
-                // Preserve stronger server scrypt hash if already present
-                const resolvedHash =
-                  existing?.passwordHash?.startsWith('scrypt$')
-                    ? existing.passwordHash
-                    : typeof u.passwordHash === 'string'
-                    ? u.passwordHash
-                    : existing?.passwordHash;
-
-                const fbUid = typeof u.firebaseUid === 'string' ? u.firebaseUid : existing?.firebaseUid;
-                const isFbAdmin = isFirebaseAdminIdentity(fbUid, emailKey);
-                serverUsersByEmail.set(emailKey, {
-                  id: u.id,
-                  businessId: String(u.businessId || existing?.businessId || 'biz-1'),
-                  name: String(u.name || existing?.name || emailKey),
-                  email: emailKey,
-                  firebaseUid: fbUid,
-                  roleId: isFbAdmin ? 'role-admin' : String(u.roleId || existing?.roleId || 'role-cashier'),
-                  locationIds: Array.isArray(u.locationIds) ? u.locationIds : [],
-                  isActive: isFbAdmin ? true : u.isActive !== false,
-                  passwordHash: resolvedHash,
-                  passwordUpdatedAt: u.passwordUpdatedAt || existing?.passwordUpdatedAt,
-                });
-              }
-            }
-          }
+          ingestDirectoryPayload(JSON.parse(payloadStr));
         }
       }
 
-      // 2. Load individual server-persisted user credential documents from /users
       const usersRes = await fetch(`${getFirestoreBaseUrl()}/users?pageSize=200`, {
         signal: controller.signal,
       });
       if (usersRes.ok) {
         const usersList = (await usersRes.json()) as any;
         if (Array.isArray(usersList?.documents)) {
+          let dirty = false;
           for (const docItem of usersList.documents) {
             const fields = docItem?.fields;
             if (!fields) continue;
@@ -411,7 +642,8 @@ async function syncDirectoryFromFirestore(force = false): Promise<void> {
                 : cloudHash || existing?.passwordHash;
 
             const fbUid = readFirestoreString(fields.firebaseUid) || existing?.firebaseUid;
-            const isFbAdmin = isFirebaseAdminIdentity(fbUid, email);
+            const isFbAdmin = isFirebaseAdminIdentity(fbUid, email) || id === 'usr-firebase-admin';
+            const locIds = readFirestoreStringArray(fields.locationIds);
             serverUsersByEmail.set(email, {
               id,
               businessId: readFirestoreString(fields.businessId) || existing?.businessId || 'biz-1',
@@ -419,13 +651,16 @@ async function syncDirectoryFromFirestore(force = false): Promise<void> {
               email,
               firebaseUid: fbUid,
               roleId: isFbAdmin ? 'role-admin' : readFirestoreString(fields.roleId) || existing?.roleId || 'role-cashier',
-              locationIds: existing?.locationIds || [],
+              locationIds: locIds.length > 0 ? locIds : existing?.locationIds || [],
+              permissions: existing?.permissions,
               isActive: isFbAdmin ? true : readFirestoreBool(fields.isActive) ?? existing?.isActive ?? true,
               passwordHash: resolvedHash,
               passwordUpdatedAt:
                 readFirestoreString(fields.passwordUpdatedAt) || existing?.passwordUpdatedAt,
             });
+            dirty = true;
           }
+          if (dirty) saveDirectoryToDisk();
         }
       }
     } finally {
@@ -475,7 +710,7 @@ async function persistUserCredentialToFirestore(user: ServerUserRecord): Promise
       body: JSON.stringify({ fields }),
     });
   } catch {
-    // Offline fallback: serverUsersByEmail retains credential in memory
+    // Offline fallback: serverUsersByEmail + .data/auth-directory.json retains credential
   }
 }
 
@@ -520,7 +755,13 @@ async function verifyFirebaseIdTokenWithGoogle(idToken: string): Promise<{
 async function verifyFirebaseEmailPasswordWithGoogle(
   email: string,
   password: string
-): Promise<{ valid: boolean; uid?: string; email?: string }> {
+): Promise<{
+  valid: boolean;
+  uid?: string;
+  email?: string;
+  idToken?: string;
+  displayName?: string;
+}> {
   try {
     const res = await fetch(
       `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
@@ -537,6 +778,8 @@ async function verifyFirebaseEmailPasswordWithGoogle(
       valid: true,
       uid: typeof data.localId === 'string' ? data.localId : undefined,
       email: data.email.trim().toLowerCase(),
+      idToken: typeof data.idToken === 'string' ? data.idToken : undefined,
+      displayName: typeof data.displayName === 'string' ? data.displayName : undefined,
     };
   } catch {
     return { valid: false };
@@ -700,12 +943,29 @@ function extractRequestToken(req: Request): string | null {
   return cookies[SESSION_COOKIE_NAME] || null;
 }
 
-function resolvePermissionsForRole(roleId: string): string[] {
+function resolvePermissionsForRole(
+  roleId: string,
+  fallbackPermissions?: string[]
+): string[] {
   const role = serverRolesById.get(roleId);
   if (role) return [...role.permissions];
-  // Least-privilege fallback if role ID is unknown
-  const cashier = serverRolesById.get('role-cashier');
-  return cashier ? [...cashier.permissions] : [];
+  if (Array.isArray(fallbackPermissions) && fallbackPermissions.length > 0) {
+    return [...fallbackPermissions];
+  }
+  return [];
+}
+
+function findServerUserBySession(session: SessionRecord): ServerUserRecord | undefined {
+  const byId = Array.from(serverUsersByEmail.values()).find((u) => u.id === session.userId);
+  if (byId) return byId;
+  if (session.firebaseUid) {
+    const byUid = Array.from(serverUsersByEmail.values()).find(
+      (u) => u.firebaseUid === session.firebaseUid
+    );
+    if (byUid) return byUid;
+  }
+  const emailKey = session.email?.trim().toLowerCase();
+  return emailKey ? serverUsersByEmail.get(emailKey) : undefined;
 }
 
 function issueRegeneratedSession(
@@ -724,15 +984,17 @@ function issueRegeneratedSession(
 
   const now = Date.now();
   const sid = crypto.randomBytes(24).toString('hex');
-  const permissions = resolvePermissionsForRole(user.roleId);
+  const permissions = resolvePermissionsForRole(user.roleId, user.permissions);
 
   const session: SessionRecord = {
     sid,
     userId: user.id,
     firebaseUid: user.firebaseUid,
     email: user.email,
+    name: user.name,
     roleId: user.roleId,
     businessId: user.businessId,
+    locationIds: Array.isArray(user.locationIds) ? [...user.locationIds] : [],
     permissions,
     createdAt: now,
     lastActivity: now,
@@ -847,6 +1109,29 @@ function requireActiveSession(req: AuthenticatedRequest, res: Response, next: Ne
     return;
   }
 
+  // Refresh live role/status from directory so admin changes apply immediately
+  const liveUser = findServerUserBySession(session);
+  if (liveUser) {
+    if (liveUser.isActive === false) {
+      activeSessions.delete(sid);
+      revokedSessions.set(sid, now);
+      clearSessionCookie(res);
+      res.status(401).json({
+        code: 'SESSION_REVOKED',
+        authenticated: false,
+        message: 'Votre compte a été désactivé par un administrateur.',
+      });
+      return;
+    }
+    session.name = liveUser.name;
+    session.roleId = liveUser.roleId;
+    session.businessId = liveUser.businessId;
+    session.locationIds = Array.isArray(liveUser.locationIds) ? [...liveUser.locationIds] : [];
+    session.permissions = resolvePermissionsForRole(liveUser.roleId, liveUser.permissions);
+  } else {
+    session.permissions = resolvePermissionsForRole(session.roleId, session.permissions);
+  }
+
   // Update last_activity timestamp on every valid authenticated request
   session.lastActivity = now;
   setSessionCookie(res, token);
@@ -868,7 +1153,7 @@ function requirePermission(permission: string) {
     }
 
     // Re-resolve permissions from authoritative server role record
-    const effectivePermissions = resolvePermissionsForRole(session.roleId);
+    const effectivePermissions = resolvePermissionsForRole(session.roleId, session.permissions);
     if (!effectivePermissions.includes(permission)) {
       res.status(403).json({
         code: 'FORBIDDEN',
@@ -954,7 +1239,27 @@ async function createApp() {
         const upgradedHash = await hashPasswordScrypt(password);
         user.passwordHash = upgradedHash;
         user.passwordUpdatedAt = new Date().toISOString();
+        saveDirectoryToDisk();
         void persistUserCredentialToFirestore(user);
+      }
+      if (check.valid && !serverRolesById.has(user.roleId)) {
+        const fbCheck = await verifyFirebaseEmailPasswordWithGoogle(email, password);
+        if (fbCheck.valid && fbCheck.uid && fbCheck.idToken) {
+          const accessInfo = await fetchUserAccessFromFirestoreWithToken(fbCheck.uid, fbCheck.idToken);
+          const bizId = accessInfo?.businessId || user.businessId;
+          if (bizId) {
+            await fetchTenantErpStateWithToken(bizId, fbCheck.idToken);
+          }
+          user = serverUsersByEmail.get(email) || user;
+          if (accessInfo) {
+            user.roleId = accessInfo.roleId || user.roleId;
+            user.businessId = accessInfo.businessId || user.businessId;
+            user.locationIds = accessInfo.locationIds.length > 0 ? accessInfo.locationIds : user.locationIds;
+            user.permissions =
+              resolvePermissionsForRole(user.roleId, accessInfo.permissions);
+            user.isActive = accessInfo.isActive;
+          }
+        }
       }
     } else {
       // Uniform timing mitigation when user/hash is absent
@@ -966,31 +1271,70 @@ async function createApp() {
       if (fbCheck.valid && fbCheck.email) {
         authenticated = true;
         const isFbAdmin = isFirebaseAdminIdentity(fbCheck.uid, fbCheck.email);
+
+        let accessInfo: FirestoreUserAccessInfo | null = null;
+        if (fbCheck.uid && fbCheck.idToken) {
+          accessInfo = await fetchUserAccessFromFirestoreWithToken(fbCheck.uid, fbCheck.idToken);
+          const targetBizId = accessInfo?.businessId || user?.businessId;
+          if (targetBizId) {
+            await fetchTenantErpStateWithToken(targetBizId, fbCheck.idToken);
+          }
+          user =
+            (fbCheck.uid
+              ? Array.from(serverUsersByEmail.values()).find((u) => u.firebaseUid === fbCheck.uid)
+              : undefined) || serverUsersByEmail.get(fbCheck.email) || user;
+        }
+
         if (!user) {
           const defaultAdminTaken = Array.from(serverUsersByEmail.values()).some(
             (u) => u.id === 'usr-firebase-admin' && u.email !== fbCheck.email
           );
+          const resolvedRoleId = isFbAdmin
+            ? 'role-admin'
+            : accessInfo?.roleId || 'role-cashier';
           user = {
-            id: isFbAdmin
-              ? defaultAdminTaken
-                ? `usr-firebase-${fbCheck.uid || Date.now()}`
-                : 'usr-firebase-admin'
-              : `usr-${fbCheck.uid || Date.now()}`,
-            businessId: 'biz-1',
-            name: isFbAdmin ? 'Administrateur Firebase' : fbCheck.email.split('@')[0] || 'Utilisateur',
+            id:
+              accessInfo?.userId ||
+              (isFbAdmin
+                ? defaultAdminTaken
+                  ? `usr-firebase-${fbCheck.uid || Date.now()}`
+                  : 'usr-firebase-admin'
+                : `usr-${fbCheck.uid || Date.now()}`),
+            businessId: accessInfo?.businessId || 'biz-1',
+            name:
+              fbCheck.displayName ||
+              (isFbAdmin ? 'Administrateur Firebase' : fbCheck.email.split('@')[0] || 'Utilisateur'),
             email: fbCheck.email,
             firebaseUid: fbCheck.uid,
-            roleId: isFbAdmin ? 'role-admin' : 'role-cashier',
-            locationIds: ['all'],
-            isActive: true,
+            roleId: resolvedRoleId,
+            locationIds: isFbAdmin
+              ? ['all']
+              : accessInfo?.locationIds || ['all'],
+            permissions: accessInfo?.permissions,
+            isActive: isFbAdmin ? true : accessInfo ? accessInfo.isActive : true,
           };
           serverUsersByEmail.set(fbCheck.email, user);
-        } else if (isFbAdmin) {
-          user.roleId = 'role-admin';
-          user.firebaseUid = fbCheck.uid || user.firebaseUid;
-          user.isActive = true;
-        } else if (fbCheck.uid && !user.firebaseUid) {
-          user.firebaseUid = fbCheck.uid;
+          saveDirectoryToDisk();
+        } else {
+          if (isFbAdmin) {
+            user.roleId = 'role-admin';
+            user.firebaseUid = fbCheck.uid || user.firebaseUid;
+            user.isActive = true;
+          } else {
+            if (fbCheck.uid && !user.firebaseUid) {
+              user.firebaseUid = fbCheck.uid;
+            }
+            if (accessInfo) {
+              user.businessId = accessInfo.businessId || user.businessId;
+              user.roleId = accessInfo.roleId || user.roleId;
+              user.locationIds = accessInfo.locationIds;
+              user.permissions =
+                accessInfo.permissions.length > 0 ? accessInfo.permissions : user.permissions;
+              user.isActive = accessInfo.isActive;
+            }
+          }
+          serverUsersByEmail.set(fbCheck.email, user);
+          saveDirectoryToDisk();
         }
       }
     }
@@ -1019,8 +1363,10 @@ async function createApp() {
       userId: session.userId,
       firebaseUid: session.firebaseUid,
       email: session.email,
+      name: session.name,
       roleId: session.roleId,
       businessId: session.businessId,
+      locationIds: session.locationIds,
       permissions: session.permissions,
       lastActivity: session.lastActivity,
       expiresAt: session.lastActivity + IDLE_TIMEOUT_MS,
@@ -1058,40 +1404,73 @@ async function createApp() {
 
     await syncDirectoryFromFirestore(false);
     const isFbAdmin = isFirebaseAdminIdentity(verified.uid, verified.email);
+
+    let accessInfo: FirestoreUserAccessInfo | null = null;
+    if (verified.uid) {
+      accessInfo = await fetchUserAccessFromFirestoreWithToken(verified.uid, firebaseIdToken);
+    }
+
     let user =
       (verified.uid
         ? Array.from(serverUsersByEmail.values()).find((u) => u.firebaseUid === verified.uid)
         : undefined) || serverUsersByEmail.get(verified.email);
+
+    const targetBizId = accessInfo?.businessId || user?.businessId;
+    if (targetBizId) {
+      await fetchTenantErpStateWithToken(targetBizId, firebaseIdToken);
+      user =
+        (verified.uid
+          ? Array.from(serverUsersByEmail.values()).find((u) => u.firebaseUid === verified.uid)
+          : undefined) ||
+        serverUsersByEmail.get(verified.email) ||
+        user;
+    }
 
     if (!user) {
       const defaultAdminTaken = Array.from(serverUsersByEmail.values()).some(
         (u) => u.id === 'usr-firebase-admin' && u.email !== verified.email
       );
       user = {
-        id: isFbAdmin
-          ? defaultAdminTaken
-            ? `usr-firebase-${verified.uid || Date.now()}`
-            : 'usr-firebase-admin'
-          : `usr-${verified.uid || Date.now()}`,
-        businessId: 'biz-1',
+        id:
+          accessInfo?.userId ||
+          (isFbAdmin
+            ? defaultAdminTaken
+              ? `usr-firebase-${verified.uid || Date.now()}`
+              : 'usr-firebase-admin'
+            : `usr-${verified.uid || Date.now()}`),
+        businessId: accessInfo?.businessId || 'biz-1',
         name:
           verified.displayName ||
           (isFbAdmin ? 'Administrateur Firebase' : verified.email.split('@')[0] || 'Utilisateur'),
         email: verified.email,
         firebaseUid: verified.uid,
-        // Least privilege for newly created non-admin Google accounts
-        roleId: isFbAdmin ? 'role-admin' : 'role-cashier',
-        locationIds: ['all'],
-        isActive: true,
+        roleId: isFbAdmin ? 'role-admin' : accessInfo?.roleId || 'role-cashier',
+        locationIds: isFbAdmin ? ['all'] : accessInfo?.locationIds || ['all'],
+        permissions: accessInfo?.permissions,
+        isActive: isFbAdmin ? true : accessInfo ? accessInfo.isActive : true,
       };
       serverUsersByEmail.set(verified.email, user);
-    } else if (isFbAdmin) {
-      user.roleId = 'role-admin';
-      user.firebaseUid = verified.uid || user.firebaseUid;
-      user.isActive = true;
+      saveDirectoryToDisk();
+    } else {
+      if (isFbAdmin) {
+        user.roleId = 'role-admin';
+        user.firebaseUid = verified.uid || user.firebaseUid;
+        user.isActive = true;
+      } else {
+        if (verified.uid && !user.firebaseUid) {
+          user.firebaseUid = verified.uid;
+        }
+        if (accessInfo) {
+          user.businessId = accessInfo.businessId || user.businessId;
+          user.roleId = accessInfo.roleId || user.roleId;
+          user.locationIds = accessInfo.locationIds;
+          user.permissions =
+            accessInfo.permissions.length > 0 ? accessInfo.permissions : user.permissions;
+          user.isActive = accessInfo.isActive;
+        }
+      }
       serverUsersByEmail.set(verified.email, user);
-    } else if (verified.uid && !user.firebaseUid) {
-      user.firebaseUid = verified.uid;
+      saveDirectoryToDisk();
     }
 
     if (user.isActive === false) {
@@ -1111,8 +1490,10 @@ async function createApp() {
       userId: session.userId,
       firebaseUid: session.firebaseUid,
       email: session.email,
+      name: session.name,
       roleId: session.roleId,
       businessId: session.businessId,
+      locationIds: session.locationIds,
       permissions: session.permissions,
       lastActivity: session.lastActivity,
       expiresAt: session.lastActivity + IDLE_TIMEOUT_MS,
@@ -1130,9 +1511,11 @@ async function createApp() {
       userId: session.userId,
       firebaseUid: session.firebaseUid,
       email: session.email,
+      name: session.name,
       roleId: session.roleId,
       businessId: session.businessId,
-      permissions: resolvePermissionsForRole(session.roleId),
+      locationIds: session.locationIds,
+      permissions: resolvePermissionsForRole(session.roleId, session.permissions),
       lastActivity: session.lastActivity,
       expiresAt: session.lastActivity + IDLE_TIMEOUT_MS,
       idleTimeoutMs: IDLE_TIMEOUT_MS,
@@ -1159,6 +1542,11 @@ async function createApp() {
     requireActiveSession,
     requirePermission('manage_users'),
     async (req: AuthenticatedRequest, res: Response) => {
+      const callerSession = req.authSession!;
+      const callerIsRoot =
+        isFirebaseAdminIdentity(callerSession.firebaseUid, callerSession.email) ||
+        callerSession.userId === 'usr-firebase-admin';
+
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const targetUserId = typeof body.targetUserId === 'string' ? body.targetUserId.trim() : '';
 
@@ -1180,6 +1568,14 @@ async function createApp() {
         return;
       }
 
+      if (!callerIsRoot && targetUser.businessId !== callerSession.businessId) {
+        res.status(403).json({
+          code: 'FORBIDDEN',
+          message: 'Accès refusé : utilisateur hors de votre entreprise.',
+        });
+        return;
+      }
+
       const { token, session } = issueRegeneratedSession(req, res, targetUser);
       res.json({
         authenticated: true,
@@ -1187,14 +1583,166 @@ async function createApp() {
         userId: session.userId,
         firebaseUid: session.firebaseUid,
         email: session.email,
+        name: session.name,
         roleId: session.roleId,
         businessId: session.businessId,
+        locationIds: session.locationIds,
         permissions: session.permissions,
         lastActivity: session.lastActivity,
         expiresAt: session.lastActivity + IDLE_TIMEOUT_MS,
         idleTimeoutMs: IDLE_TIMEOUT_MS,
         warningLeadMs: WARNING_LEAD_MS,
       });
+    }
+  );
+
+  // Server-enforced RBAC: synchronize tenant roles and user directory so custom roles & role changes persist immediately
+  app.post(
+    '/api/admin/sync-directory',
+    requireActiveSession,
+    requirePermission('manage_users'),
+    (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const callerSession = req.authSession!;
+        const callerIsRoot =
+          isFirebaseAdminIdentity(callerSession.firebaseUid, callerSession.email) ||
+          callerSession.userId === 'usr-firebase-admin';
+        const callerPermissions = new Set(
+          resolvePermissionsForRole(callerSession.roleId, callerSession.permissions)
+        );
+        const canManageRoles = callerIsRoot || callerPermissions.has('manage_roles');
+
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const targetBusinessId =
+          typeof body.businessId === 'string' && body.businessId.trim()
+            ? body.businessId.trim()
+            : callerSession.businessId || 'biz-1';
+
+        if (!callerIsRoot && targetBusinessId !== callerSession.businessId) {
+          res.status(403).json({
+            code: 'FORBIDDEN',
+            message: 'Accès refusé : entreprise non autorisée.',
+          });
+          return;
+        }
+
+        if (canManageRoles && Array.isArray(body.roles)) {
+          for (const rawRole of body.roles) {
+            if (!rawRole || typeof rawRole.id !== 'string' || !Array.isArray(rawRole.permissions)) {
+              continue;
+            }
+            const existing = serverRolesById.get(rawRole.id);
+            if (existing?.isPredefined) continue;
+            if (!callerIsRoot && rawRole.businessId && rawRole.businessId !== targetBusinessId) {
+              continue;
+            }
+            const rawPerms = rawRole.permissions.filter(
+              (p: unknown): p is string => typeof p === 'string'
+            );
+            const sanitizedPerms = callerIsRoot
+              ? rawPerms
+              : rawPerms.filter((p) => callerPermissions.has(p));
+
+            serverRolesById.set(rawRole.id, {
+              id: rawRole.id,
+              businessId:
+                typeof rawRole.businessId === 'string' ? rawRole.businessId : targetBusinessId,
+              name: String(rawRole.name || rawRole.id),
+              isPredefined: Boolean(rawRole.isPredefined),
+              permissions: sanitizedPerms,
+            });
+          }
+        }
+
+        const syncedUserIds = new Set<string>();
+        if (Array.isArray(body.users)) {
+          for (const rawUser of body.users) {
+            if (!rawUser || typeof rawUser.id !== 'string' || typeof rawUser.email !== 'string') {
+              continue;
+            }
+            const emailKey = rawUser.email.trim().toLowerCase();
+            if (!EMAIL_PATTERN.test(emailKey) || !USER_ID_PATTERN.test(rawUser.id)) continue;
+
+            const userBizId =
+              typeof rawUser.businessId === 'string' && rawUser.businessId.trim()
+                ? rawUser.businessId.trim()
+                : targetBusinessId;
+            if (!callerIsRoot && userBizId !== targetBusinessId) continue;
+
+            const existingById = Array.from(serverUsersByEmail.entries()).find(
+              ([, u]) => u.id === rawUser.id
+            );
+            const existing = serverUsersByEmail.get(emailKey) || existingById?.[1];
+
+            const isTargetRootAdmin =
+              isFirebaseAdminIdentity(rawUser.firebaseUid || existing?.firebaseUid, emailKey) ||
+              rawUser.id === 'usr-firebase-admin';
+
+            if (!callerIsRoot && isTargetRootAdmin) {
+              syncedUserIds.add(rawUser.id);
+              continue;
+            }
+
+            if (existingById && existingById[0] !== emailKey) {
+              serverUsersByEmail.delete(existingById[0]);
+            }
+
+            const roleId = isTargetRootAdmin
+              ? 'role-admin'
+              : typeof rawUser.roleId === 'string' && rawUser.roleId.trim()
+              ? rawUser.roleId.trim()
+              : existing?.roleId || 'role-cashier';
+
+            if (!callerIsRoot && roleId === 'role-admin' && !callerPermissions.has('manage_roles')) {
+              continue;
+            }
+
+            const rolePerms = resolvePermissionsForRole(roleId, existing?.permissions);
+            const firebaseUid =
+              typeof rawUser.firebaseUid === 'string' && rawUser.firebaseUid.trim()
+                ? rawUser.firebaseUid.trim()
+                : existing?.firebaseUid;
+
+            serverUsersByEmail.set(emailKey, {
+              id: rawUser.id,
+              businessId: callerIsRoot ? userBizId : targetBusinessId,
+              name: typeof rawUser.name === 'string' && rawUser.name.trim()
+                ? rawUser.name.trim()
+                : existing?.name || emailKey,
+              email: emailKey,
+              firebaseUid,
+              roleId,
+              locationIds: Array.isArray(rawUser.locationIds)
+                ? rawUser.locationIds.filter((l: unknown): l is string => typeof l === 'string')
+                : existing?.locationIds || [],
+              permissions: rolePerms,
+              isActive: isTargetRootAdmin ? true : rawUser.isActive !== false,
+              passwordHash: existing?.passwordHash,
+              passwordUpdatedAt: existing?.passwordUpdatedAt,
+            });
+            syncedUserIds.add(rawUser.id);
+          }
+        }
+
+        if (body.pruneBusinessUsers === true) {
+          for (const [emailKey, u] of Array.from(serverUsersByEmail.entries())) {
+            const isTargetRootAdmin =
+              isFirebaseAdminIdentity(u.firebaseUid, emailKey) || u.id === 'usr-firebase-admin';
+            if (isTargetRootAdmin) continue;
+            if (u.businessId === targetBusinessId && !syncedUserIds.has(u.id)) {
+              serverUsersByEmail.delete(emailKey);
+            }
+          }
+        }
+
+        saveDirectoryToDisk();
+        res.json({ ok: true });
+      } catch {
+        res.status(500).json({
+          code: 'SERVER_ERROR',
+          message: 'Impossible de synchroniser l’annuaire sur le serveur.',
+        });
+      }
     }
   );
 
@@ -1205,6 +1753,14 @@ async function createApp() {
     requirePermission('manage_users'),
     async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const callerSession = req.authSession!;
+        const callerIsRoot =
+          isFirebaseAdminIdentity(callerSession.firebaseUid, callerSession.email) ||
+          callerSession.userId === 'usr-firebase-admin';
+        const callerPermissions = new Set(
+          resolvePermissionsForRole(callerSession.roleId, callerSession.permissions)
+        );
+
         const body = req.body && typeof req.body === 'object' ? req.body : {};
         const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
         const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
@@ -1222,6 +1778,14 @@ async function createApp() {
           return;
         }
 
+        if (!callerIsRoot && businessId !== callerSession.businessId) {
+          res.status(403).json({
+            code: 'FORBIDDEN',
+            message: 'Accès refusé : entreprise non autorisée.',
+          });
+          return;
+        }
+
         if (password && (password.length < 8 || password.length > 256)) {
           res.status(400).json({
             code: 'INVALID_PASSWORD',
@@ -1232,18 +1796,61 @@ async function createApp() {
 
         const existingById = Array.from(serverUsersByEmail.entries()).find(([, u]) => u.id === userId);
         const existing = serverUsersByEmail.get(email) || existingById?.[1];
-        if (existingById && existingById[0] !== email) {
-          serverUsersByEmail.delete(existingById[0]);
-        }
 
         const firebaseUid =
           typeof body.firebaseUid === 'string' && body.firebaseUid.trim()
             ? body.firebaseUid.trim()
             : existing?.firebaseUid;
 
-        const isFbAdmin = isFirebaseAdminIdentity(firebaseUid, email) || userId === 'usr-firebase-admin';
+        const isFbAdmin =
+          isFirebaseAdminIdentity(firebaseUid, email) ||
+          isFirebaseAdminIdentity(existing?.firebaseUid, existing?.email) ||
+          userId === 'usr-firebase-admin';
+
+        if (!callerIsRoot && isFbAdmin) {
+          res.status(403).json({
+            code: 'FORBIDDEN',
+            message: 'Le compte Administrateur Firebase ne peut pas être modifié.',
+          });
+          return;
+        }
+
+        if (!callerIsRoot && requestedRoleId === 'role-admin' && !callerPermissions.has('manage_roles')) {
+          res.status(403).json({
+            code: 'FORBIDDEN',
+            message: 'Attribution du rôle administrateur refusée.',
+          });
+          return;
+        }
+
+        if (existingById && existingById[0] !== email) {
+          serverUsersByEmail.delete(existingById[0]);
+        }
+
         const roleId = isFbAdmin ? 'role-admin' : requestedRoleId;
         const isActive = isFbAdmin ? true : requestedIsActive;
+
+        const bodyPermissions = Array.isArray(body.permissions)
+          ? body.permissions.filter((p: unknown): p is string => typeof p === 'string')
+          : undefined;
+
+        if (
+          bodyPermissions &&
+          !serverRolesById.get(roleId)?.isPredefined &&
+          (callerIsRoot || callerPermissions.has('manage_roles'))
+        ) {
+          const existingRole = serverRolesById.get(roleId);
+          const safePerms = callerIsRoot
+            ? bodyPermissions
+            : bodyPermissions.filter((p) => callerPermissions.has(p));
+          serverRolesById.set(roleId, {
+            id: roleId,
+            businessId,
+            name: existingRole?.name || roleId,
+            isPredefined: false,
+            permissions: safePerms,
+          });
+        }
 
         let nextHash = existing?.passwordHash;
         let passwordUpdatedAt = existing?.passwordUpdatedAt;
@@ -1252,6 +1859,11 @@ async function createApp() {
           nextHash = await hashPasswordScrypt(password);
           passwordUpdatedAt = new Date().toISOString();
         }
+
+        const resolvedPermissions = resolvePermissionsForRole(
+          roleId,
+          bodyPermissions || existing?.permissions
+        );
 
         const updatedRecord: ServerUserRecord = {
           id: userId,
@@ -1263,12 +1875,14 @@ async function createApp() {
           locationIds: Array.isArray(body.locationIds)
             ? body.locationIds.filter((l: unknown): l is string => typeof l === 'string')
             : existing?.locationIds || [],
+          permissions: resolvedPermissions,
           isActive,
           passwordHash: nextHash,
           passwordUpdatedAt,
         };
 
         serverUsersByEmail.set(email, updatedRecord);
+        saveDirectoryToDisk();
         await persistUserCredentialToFirestore(updatedRecord);
 
         res.json({

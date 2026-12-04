@@ -11,8 +11,10 @@ export interface ServerSessionInfo {
   userId?: string;
   firebaseUid?: string;
   email?: string;
+  name?: string;
   roleId?: string;
   businessId?: string;
+  locationIds?: string[];
   permissions?: string[];
   lastActivity?: number;
   expiresAt?: number;
@@ -142,8 +144,10 @@ export async function loginWithPasswordOnServer(
         userId: data.userId,
         firebaseUid: typeof data.firebaseUid === 'string' ? data.firebaseUid : undefined,
         email: data.email,
+        name: typeof data.name === 'string' ? data.name : undefined,
         roleId: data.roleId,
         businessId: data.businessId,
+        locationIds: Array.isArray(data.locationIds) ? data.locationIds : undefined,
         permissions: Array.isArray(data.permissions) ? data.permissions : [],
         lastActivity: data.lastActivity,
         expiresAt: data.expiresAt,
@@ -201,8 +205,10 @@ export async function createServerSession(payload: {
         userId: data.userId,
         firebaseUid: typeof data.firebaseUid === 'string' ? data.firebaseUid : undefined,
         email: data.email,
+        name: typeof data.name === 'string' ? data.name : undefined,
         roleId: data.roleId,
         businessId: data.businessId,
+        locationIds: Array.isArray(data.locationIds) ? data.locationIds : undefined,
         permissions: Array.isArray(data.permissions) ? data.permissions : [],
         lastActivity: data.lastActivity,
         expiresAt: data.expiresAt,
@@ -254,8 +260,10 @@ export async function checkServerSession(): Promise<ServerSessionInfo> {
         userId: data.userId,
         firebaseUid: typeof data.firebaseUid === 'string' ? data.firebaseUid : undefined,
         email: data.email,
+        name: typeof data.name === 'string' ? data.name : undefined,
         roleId: data.roleId,
         businessId: data.businessId,
+        locationIds: Array.isArray(data.locationIds) ? data.locationIds : undefined,
         permissions: Array.isArray(data.permissions) ? data.permissions : [],
         lastActivity: data.lastActivity,
         expiresAt: data.expiresAt,
@@ -362,6 +370,7 @@ export async function saveUserCredentialOnServer(
     businessId: string;
     roleId: string;
     locationIds: string[];
+    permissions?: string[];
     isActive: boolean;
     firebaseUid?: string;
     password?: string;
@@ -450,8 +459,10 @@ export async function switchUserOnServer(targetUserId: string): Promise<ServerSe
         userId: data.userId,
         firebaseUid: typeof data.firebaseUid === 'string' ? data.firebaseUid : undefined,
         email: data.email,
+        name: typeof data.name === 'string' ? data.name : undefined,
         roleId: data.roleId,
         businessId: data.businessId,
+        locationIds: Array.isArray(data.locationIds) ? data.locationIds : undefined,
         permissions: Array.isArray(data.permissions) ? data.permissions : [],
         lastActivity: data.lastActivity,
         expiresAt: data.expiresAt,
@@ -481,6 +492,42 @@ export async function switchUserOnServer(targetUserId: string): Promise<ServerSe
       idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
       warningLeadMs: DEFAULT_WARNING_LEAD_MS,
     };
+  }
+}
+
+export async function syncDirectoryOnServer(payload: {
+  businessId: string;
+  roles: {
+    id: string;
+    businessId?: string;
+    name: string;
+    isPredefined?: boolean;
+    permissions: string[];
+  }[];
+  users: {
+    id: string;
+    businessId: string;
+    name: string;
+    email: string;
+    firebaseUid?: string;
+    roleId: string;
+    locationIds: string[];
+    isActive?: boolean;
+  }[];
+  pruneBusinessUsers?: boolean;
+}): Promise<boolean> {
+  try {
+    const res = await apiFetch('/api/admin/sync-directory', {
+      method: 'POST',
+      skipExpiredNotify: true,
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    return res.ok;
+  } catch {
+    return false;
   }
 }
 

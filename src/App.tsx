@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { ERPProvider } from './context/ERPContext';
 import { Header } from './components/layout/Header';
 import { Sidebar } from './components/layout/Sidebar';
@@ -32,6 +32,7 @@ const MainAppContent: React.FC = () => {
   const {
     state,
     currentBusiness,
+    currentUser,
     currentRole,
     hasPermission,
     isFirebaseAdmin,
@@ -101,19 +102,42 @@ const MainAppContent: React.FC = () => {
   const [activeStockAdjProduct, setActiveStockAdjProduct] = useState<any>(null);
   const [activeBarcodeProduct, setActiveBarcodeProduct] = useState<any>(null);
 
-  // Route user to their authorized landing page when logging in or switching user/role
-  useEffect(() => {
-    if (!state.isAuthenticated) return;
-    setActiveTab(getDefaultTabForUser());
-  }, [state.currentUserId, state.isAuthenticated]);
+  const lastRoutedIdentityRef = useRef<string>('');
+  const lastWasRestrictedRef = useRef<boolean>(false);
 
-  // Guard against role permission changes while already authenticated
+  // Route user to their authorized landing page when logging in, switching user/role, or finishing role hydration
   useEffect(() => {
-    if (!state.isAuthenticated) return;
+    if (!state.isAuthenticated) {
+      lastRoutedIdentityRef.current = '';
+      lastWasRestrictedRef.current = false;
+      return;
+    }
+
+    const identityKey = `${state.currentUserId}:${currentUser?.roleId || ''}:${currentRole?.id || ''}:${isFirebaseAdmin}`;
+    const isRestrictedNow = !isFirebaseAdmin && (currentRole?.permissions?.length || 0) === 0;
+
+    if (
+      lastRoutedIdentityRef.current !== identityKey ||
+      (lastWasRestrictedRef.current && !isRestrictedNow)
+    ) {
+      lastRoutedIdentityRef.current = identityKey;
+      lastWasRestrictedRef.current = isRestrictedNow;
+      setActiveTab(getDefaultTabForUser());
+      return;
+    }
+
+    lastWasRestrictedRef.current = isRestrictedNow;
     if (!canAccessTab(activeTab)) {
       setActiveTab(getDefaultTabForUser());
     }
-  }, [activeTab, currentRole, isFirebaseAdmin, state.isAuthenticated]);
+  }, [
+    state.currentUserId,
+    state.isAuthenticated,
+    currentUser?.roleId,
+    currentRole,
+    isFirebaseAdmin,
+    activeTab,
+  ]);
 
   const handleOpenStockAdj = () => {
     const firstProduct = (state.products || []).find((p) => p && p.businessId === currentBusiness?.id);

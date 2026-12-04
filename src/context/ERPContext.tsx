@@ -20,6 +20,8 @@ import {
   loadERPStateFromCloudDetailed,
   subscribeToERPStateCloud,
   syncUserAccessDirectory,
+  fetchCurrentUserAccessProfile,
+  CloudUserAccessProfile,
   auth,
   beginFirebaseAuthAction,
   getFirebaseAuthEpoch,
@@ -40,6 +42,7 @@ import {
   revokeServerSession,
   subscribeSessionExpired,
   switchUserOnServer,
+  syncDirectoryOnServer,
 } from '../lib/sessionClient';
 import {
   Business,
@@ -370,6 +373,73 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
+  const ensureRoleInList = (
+    roles: Role[],
+    roleId: string | undefined,
+    permissions: string[] | undefined,
+    businessId: string
+  ): Role[] => {
+    if (!roleId) return roles;
+    const safePerms = Array.isArray(permissions)
+      ? (permissions.filter((p): p is Role['permissions'][number] => typeof p === 'string'))
+      : [];
+    const existing = roles.find((r) => r && r.id === roleId);
+    if (!existing) {
+      if (roleId === 'role-admin') return roles;
+      return [
+        ...roles,
+        {
+          id: roleId,
+          businessId,
+          name:
+            roleId === 'role-cashier'
+              ? 'Caissier / Vendeur'
+              : roleId === 'role-stock'
+              ? 'Responsable Stock'
+              : `Rôle (${roleId})`,
+          isPredefined: roleId === 'role-cashier' || roleId === 'role-admin',
+          description: 'Rôle synchronisé',
+          permissions: safePerms,
+        },
+      ];
+    }
+    if (!existing.isPredefined && permissions && permissions.length > 0 && existing.permissions.length === 0) {
+      return roles.map((r) => (r.id === roleId ? { ...r, permissions: safePerms } : r));
+    }
+    return roles;
+  };
+
+  const syncServerDirectorySnapshot = (snapshotState: ERPState, pruneBusinessUsers = false) => {
+    const bizId = snapshotState.currentBusinessId || snapshotState.businesses[0]?.id || 'biz-1';
+    const tenantRoles = (snapshotState.roles || [])
+      .filter((r) => r && (r.isPredefined || !r.businessId || r.businessId === bizId))
+      .map((r) => ({
+        id: r.id,
+        businessId: r.businessId,
+        name: r.name,
+        isPredefined: r.isPredefined,
+        permissions: r.permissions,
+      }));
+    const tenantUsers = (snapshotState.users || [])
+      .filter((u) => u && (u.businessId === bizId || isFirebaseAdminAccount({ uid: u.firebaseUid, email: u.email, userId: u.id })))
+      .map((u) => ({
+        id: u.id,
+        businessId: u.businessId,
+        name: u.name,
+        email: u.email,
+        firebaseUid: u.firebaseUid,
+        roleId: u.roleId,
+        locationIds: u.locationIds || [],
+        isActive: u.isActive !== false,
+      }));
+    void syncDirectoryOnServer({
+      businessId: bizId,
+      roles: tenantRoles,
+      users: tenantUsers,
+      pruneBusinessUsers,
+    });
+  };
+
   // Track Firebase Authentication user UID changes and automatically recognize the Firebase Admin UID
   useEffect(() => {
     const unsubscribeAuth = onAuthStateChanged(auth, (fbUser) => {
@@ -381,6 +451,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setState((prev) => {
           if (!prev.isAuthenticated) return prev;
           const activeUser = prev.users.find((u) => u && u.id === prev.currentUserId);
+          // Respect intentional user-switching by administrator to another non-admin user in Header
+          if (
+            activeUser &&
+            activeUser.id !== 'usr-firebase-admin' &&
+            activeUser.firebaseUid !== FIREBASE_ADMIN_UID &&
+            activeUser.email?.trim().toLowerCase() !== FIREBASE_ADMIN_EMAIL
+          ) {
+            return prev;
+          }
           if (
             activeUser &&
             activeUser.firebaseUid === FIREBASE_ADMIN_UID &&
@@ -452,14 +531,111 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         email: auth.currentUser.email,
       });
 
-      // Firestore rules require email_verified == true for non-root Firebase users
-      if (!isRootAccount && !auth.currentUser.emailVerified) {
-        setCloudSyncStatus('offline');
-        return;
-      }
-
       let resolvedBizId = stateRef.current.currentBusinessId || 'biz-1';
-      let activeAccessProfile: Awaited<ReturnType<typeof loadERPStateFromCloudDetailed>>['accessProfile'] = null;
+      let activeAccessProfile: CloudUserAccessProfile | null = null;
+
+      const mergeCloudDataIntoState = (
+        cloudData: ReturnType<typeof extractSharedERPData>,
+        accessProfile: CloudUserAccessProfile | null
+      ) => {
+        isSyncingFromCloud.current = true;
+        setState((prev) => {
+          const prevActiveUser = prev.users.find((u) => u && u.id === prev.currentUserId);
+          const cloudUsers = Array.isArray(cloudData.users) ? [...cloudData.users] : [];
+          const activeFbUid = (!isRootAccount && (accessProfile?.uid || auth.currentUser?.uid)) || undefined;
+          const activeEmail =
+            (!isRootAccount && (accessProfile?.email || auth.currentUser?.email)?.trim().toLowerCase()) ||
+            prevActiveUser?.email?.trim().toLowerCase();
+
+          let matchedCloudUser =
+            cloudUsers.find((u) => u && u.id === prev.currentUserId) ||
+            (activeFbUid ? cloudUsers.find((u) => u && u.firebaseUid === activeFbUid) : undefined) ||
+            (activeEmail
+              ? cloudUsers.find((u) => u && u.email?.trim().toLowerCase() === activeEmail)
+              : undefined);
+
+          if (!matchedCloudUser && prevActiveUser) {
+            cloudUsers.push(prevActiveUser);
+            matchedCloudUser = prevActiveUser;
+          }
+
+          const validUserId = matchedCloudUser?.id || prev.currentUserId;
+
+          const pinnedBizId =
+            !isRootAccount && accessProfile?.businessId
+              ? accessProfile.businessId
+              : prev.currentBusinessId;
+          const bizStillExists = cloudData.businesses?.some((b) => b.id === pinnedBizId);
+          const validBizId = bizStillExists
+            ? pinnedBizId
+            : cloudData.businesses?.[0]?.id || pinnedBizId;
+
+          let validLocId = prev.currentLocationId;
+          if (
+            !isRootAccount &&
+            accessProfile &&
+            Array.isArray(accessProfile.locationIds) &&
+            accessProfile.locationIds.length > 0 &&
+            !accessProfile.locationIds.includes('all') &&
+            !accessProfile.locationIds.includes(validLocId)
+          ) {
+            validLocId = accessProfile.locationIds[0];
+          } else if (
+            !isRootAccount &&
+            matchedCloudUser &&
+            Array.isArray(matchedCloudUser.locationIds) &&
+            matchedCloudUser.locationIds.length > 0 &&
+            !matchedCloudUser.locationIds.includes('all') &&
+            !matchedCloudUser.locationIds.includes(validLocId)
+          ) {
+            validLocId = matchedCloudUser.locationIds[0];
+          }
+
+          const syncedUsers =
+            !isRootAccount && accessProfile
+              ? cloudUsers.map((u) =>
+                  u &&
+                  (u.id === validUserId ||
+                    (accessProfile.uid && u.firebaseUid === accessProfile.uid))
+                    ? {
+                        ...u,
+                        businessId: accessProfile.businessId || u.businessId,
+                        roleId: accessProfile.roleId || u.roleId,
+                        locationIds: accessProfile.locationIds || u.locationIds,
+                        isActive: accessProfile.isActive,
+                      }
+                    : u
+                )
+              : cloudUsers;
+
+          const syncedRoles = ensureRoleInList(
+            Array.isArray(cloudData.roles) && cloudData.roles.length > 0
+              ? cloudData.roles
+              : prev.roles,
+            !isRootAccount ? accessProfile?.roleId || matchedCloudUser?.roleId : undefined,
+            !isRootAccount ? accessProfile?.permissions : undefined,
+            validBizId
+          );
+
+          const merged = normalizeERPState(
+            {
+              ...prev,
+              ...cloudData,
+              roles: syncedRoles,
+              users: syncedUsers,
+            },
+            {
+              currentUserId: validUserId,
+              currentBusinessId: validBizId,
+              currentLocationId: validLocId,
+              isAuthenticated: prev.isAuthenticated,
+              language: prev.language,
+            }
+          );
+          saveERPState(merged);
+          return merged;
+        });
+      };
 
       try {
         setCloudSyncStatus('syncing');
@@ -509,71 +685,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               }
             }
           } else {
-            const cloudData = cloudResult.data;
-            isSyncingFromCloud.current = true;
-            setState((prev) => {
-              const userStillExists = cloudData.users?.some((u) => u.id === prev.currentUserId);
-              const validUserId = userStillExists
-                ? prev.currentUserId
-                : cloudData.users?.[0]?.id || prev.currentUserId;
-
-              const pinnedBizId =
-                !isRootAccount && activeAccessProfile?.businessId
-                  ? activeAccessProfile.businessId
-                  : prev.currentBusinessId;
-              const bizStillExists = cloudData.businesses?.some((b) => b.id === pinnedBizId);
-              const validBizId = bizStillExists
-                ? pinnedBizId
-                : cloudData.businesses?.[0]?.id || pinnedBizId;
-
-              let validLocId = prev.currentLocationId;
-              if (
-                !isRootAccount &&
-                activeAccessProfile &&
-                Array.isArray(activeAccessProfile.locationIds) &&
-                activeAccessProfile.locationIds.length > 0 &&
-                !activeAccessProfile.locationIds.includes('all') &&
-                !activeAccessProfile.locationIds.includes(validLocId)
-              ) {
-                validLocId = activeAccessProfile.locationIds[0];
-              }
-
-              const syncedUsers =
-                !isRootAccount && activeAccessProfile && Array.isArray(cloudData.users)
-                  ? cloudData.users.map((u) =>
-                      u.id === validUserId ||
-                      (activeAccessProfile?.uid && u.firebaseUid === activeAccessProfile.uid)
-                        ? {
-                            ...u,
-                            businessId: activeAccessProfile.businessId || u.businessId,
-                            roleId: activeAccessProfile.roleId || u.roleId,
-                            locationIds: activeAccessProfile.locationIds || u.locationIds,
-                            isActive: activeAccessProfile.isActive,
-                          }
-                        : u
-                    )
-                  : cloudData.users;
-
-              const merged = normalizeERPState(
-                {
-                  ...prev,
-                  ...cloudData,
-                  users: syncedUsers,
-                },
-                {
-                  currentUserId: validUserId,
-                  currentBusinessId: validBizId,
-                  currentLocationId: validLocId,
-                  isAuthenticated: prev.isAuthenticated,
-                  language: prev.language,
-                }
-              );
-              saveERPState(merged);
-              return merged;
-            });
+            mergeCloudDataIntoState(cloudResult.data, activeAccessProfile);
             markCloudSyncCompleted(cloudResult.updatedAt);
             setLastCloudSyncTime(new Date());
             setCloudSyncStatus('synced');
+            if (isRootAccount) {
+              syncServerDirectorySnapshot(stateRef.current);
+            }
           }
         } else if (cloudResult.status === 'missing') {
           const canBootstrapCloud =
@@ -633,50 +751,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               return;
             }
 
-            isSyncingFromCloud.current = true;
-            setState((prev) => {
-              const userStillExists = incomingData.users?.some((u) => u.id === prev.currentUserId);
-              const validUserId = userStillExists
-                ? prev.currentUserId
-                : incomingData.users?.[0]?.id || prev.currentUserId;
-
-              const pinnedBizId =
-                !isRootAccount && activeAccessProfile?.businessId
-                  ? activeAccessProfile.businessId
-                  : prev.currentBusinessId;
-              const bizStillExists = incomingData.businesses?.some((b) => b.id === pinnedBizId);
-              const validBizId = bizStillExists
-                ? pinnedBizId
-                : incomingData.businesses?.[0]?.id || pinnedBizId;
-
-              let validLocId = prev.currentLocationId;
-              if (
-                !isRootAccount &&
-                activeAccessProfile &&
-                Array.isArray(activeAccessProfile.locationIds) &&
-                activeAccessProfile.locationIds.length > 0 &&
-                !activeAccessProfile.locationIds.includes('all') &&
-                !activeAccessProfile.locationIds.includes(validLocId)
-              ) {
-                validLocId = activeAccessProfile.locationIds[0];
-              }
-
-              const merged = normalizeERPState(
-                {
-                  ...prev,
-                  ...incomingData,
-                },
-                {
-                  currentUserId: validUserId,
-                  currentBusinessId: validBizId,
-                  currentLocationId: validLocId,
-                  isAuthenticated: prev.isAuthenticated,
-                  language: prev.language,
-                }
-              );
-              saveERPState(merged);
-              return merged;
-            });
+            mergeCloudDataIntoState(incomingData, activeAccessProfile);
             markCloudSyncCompleted(incomingUpdatedAt);
             setLastCloudSyncTime(new Date());
             setCloudSyncStatus('synced');
@@ -873,27 +948,27 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ? null
       : (state.locations || []).find((l) => l && l.id === state.currentLocationId) || null;
 
+  const matchedCurrentUser =
+    state.users && state.users.find((u) => u && u.id === state.currentUserId);
   const currentUser: User =
-    (state.users && state.users.find((u) => u && u.id === state.currentUserId)) ||
-    (state.users && state.users[0]) || {
-      id: 'usr-1',
-      name: 'Administrateur',
-      email: 'admin@commerce.ci',
+    matchedCurrentUser ||
+    (!state.isAuthenticated && state.users && state.users[0]) || {
+      id: state.currentUserId || 'usr-restricted',
+      name: 'Utilisateur',
+      email: '',
       businessId: currentBusiness.id,
-      roleId: 'role-admin',
-      locationIds: ['all'],
-      isActive: true,
-      status: 'active' as const,
-      phone: '+225 01 02 03 04',
+      roleId: 'role-restricted',
+      locationIds: [],
+      isActive: !state.isAuthenticated,
+      status: state.isAuthenticated ? ('inactive' as const) : ('active' as const),
+      phone: '',
     };
 
-  // Determine if active session belongs to the Firebase administrator
+  // Evaluate Firebase Admin strictly against the currently active user profile (respects Header user switching)
   const isFirebaseAdmin = Boolean(
-    firebaseAuthUid === FIREBASE_ADMIN_UID ||
-    auth.currentUser?.uid === FIREBASE_ADMIN_UID ||
     currentUser?.firebaseUid === FIREBASE_ADMIN_UID ||
     currentUser?.id === 'usr-firebase-admin' ||
-    currentUser?.email?.toLowerCase() === FIREBASE_ADMIN_EMAIL
+    currentUser?.email?.trim().toLowerCase() === FIREBASE_ADMIN_EMAIL
   );
 
   const matchedRole = state.roles && state.roles.find((r) => r && r.id === currentUser.roleId);
@@ -994,28 +1069,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const setUserId = (id: string) => {
-    if (!hasPermission('manage_users')) return;
-    void switchUserOnServer(id).then((res) => {
-      if (res.ok || res.offline || res.apiUnavailable) {
-        if (res.ok) {
-          setIdleTimeoutMs(res.idleTimeoutMs);
-          setWarningLeadMs(res.warningLeadMs);
-        }
-        setState((prev) => {
-          const targetUser = prev.users.find((u) => u.id === id);
-          const next = {
-            ...prev,
-            currentUserId: id,
-            currentBusinessId: targetUser ? targetUser.businessId : prev.currentBusinessId,
-          };
-          saveERPState(next);
-          return next;
-        });
-      }
-    });
-  };
-
   const resolveLocationForUser = (targetUser: User | undefined, fallbackLocationId: string): string => {
     if (
       targetUser &&
@@ -1026,6 +1079,60 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return targetUser.locationIds[0];
     }
     return fallbackLocationId || 'all';
+  };
+
+  const setUserId = (id: string) => {
+    if (!hasPermission('manage_users')) return;
+    void (async () => {
+      let res = await switchUserOnServer(id);
+      if (!res.ok && res.status === 404) {
+        const snapshot = stateRef.current;
+        const bizId = snapshot.currentBusinessId || snapshot.businesses[0]?.id || 'biz-1';
+        const synced = await syncDirectoryOnServer({
+          businessId: bizId,
+          roles: snapshot.roles.map((r) => ({
+            id: r.id,
+            businessId: r.businessId,
+            name: r.name,
+            isPredefined: r.isPredefined,
+            permissions: r.permissions,
+          })),
+          users: snapshot.users.map((u) => ({
+            id: u.id,
+            businessId: u.businessId,
+            name: u.name,
+            email: u.email,
+            firebaseUid: u.firebaseUid,
+            roleId: u.roleId,
+            locationIds: u.locationIds || [],
+            isActive: u.isActive !== false,
+          })),
+        });
+        if (synced) {
+          res = await switchUserOnServer(id);
+        }
+      }
+      if (res.ok || res.offline || res.apiUnavailable) {
+        if (res.ok) {
+          setIdleTimeoutMs(res.idleTimeoutMs);
+          setWarningLeadMs(res.warningLeadMs);
+        }
+        suppressMutationTrackingRef.current = true;
+        setState((prev) => {
+          const targetUser = prev.users.find((u) => u.id === id);
+          const next = {
+            ...prev,
+            currentUserId: id,
+            currentBusinessId: targetUser ? targetUser.businessId : prev.currentBusinessId,
+            currentLocationId: targetUser
+              ? resolveLocationForUser(targetUser, 'all')
+              : prev.currentLocationId,
+          };
+          saveERPState(next);
+          return next;
+        });
+      }
+    })();
   };
 
   const loginWithFirebaseUser = async (profile: {
@@ -1071,25 +1178,55 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setFirebaseAuthUid(auth.currentUser.uid);
     }
 
+    const accessProfile = auth.currentUser
+      ? await fetchCurrentUserAccessProfile().catch(() => null)
+      : null;
+
     const isAdminAccount = isFirebaseAdminAccount({
       uid: resolvedUid,
       email: normalizedEmail,
-      userId: sessionRes.userId,
+      userId: accessProfile?.userId || sessionRes.userId,
     });
 
-    const existing = state.users.find(
-      (u) =>
-        u &&
-        ((resolvedUid && u.firebaseUid === resolvedUid) ||
-          u.email?.trim().toLowerCase() === normalizedEmail)
-    );
-
-    if (existing && existing.isActive === false && !isAdminAccount) {
+    if (!isAdminAccount && accessProfile && accessProfile.isActive === false) {
+      await firebaseSignOut(auth).catch(() => {});
+      void revokeServerSession();
       return {
         success: false,
         error: 'Email ou mot de passe incorrect. Veuillez vérifier vos identifiants.',
       };
     }
+
+    const existing = state.users.find(
+      (u) =>
+        u &&
+        ((resolvedUid && u.firebaseUid === resolvedUid) ||
+          (sessionRes.userId && u.id === sessionRes.userId) ||
+          u.email?.trim().toLowerCase() === normalizedEmail)
+    );
+
+    if (
+      existing &&
+      existing.isActive === false &&
+      !isAdminAccount &&
+      accessProfile?.isActive !== true
+    ) {
+      return {
+        success: false,
+        error: 'Email ou mot de passe incorrect. Veuillez vérifier vos identifiants.',
+      };
+    }
+
+    const resolvedRoleId = isAdminAccount
+      ? 'role-admin'
+      : accessProfile?.roleId || sessionRes.roleId || existing?.roleId || 'role-cashier';
+    const resolvedPermissions =
+      accessProfile?.permissions && accessProfile.permissions.length > 0
+        ? accessProfile.permissions
+        : sessionRes.permissions;
+    const resolvedLocationIds = isAdminAccount
+      ? ['all']
+      : accessProfile?.locationIds || sessionRes.locationIds || existing?.locationIds || [];
 
     suppressMutationTrackingRef.current = true;
     setState((prev) => {
@@ -1097,34 +1234,46 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (u) =>
           u &&
           ((resolvedUid && u.firebaseUid === resolvedUid) ||
+            (sessionRes.userId && u.id === sessionRes.userId) ||
             u.email?.trim().toLowerCase() === normalizedEmail)
       );
 
-      const adminRole =
-        prev.roles.find((r) => r.id === 'role-admin' || r.name.toLowerCase().includes('admin')) ||
-        prev.roles[0];
-      const cashierRole = prev.roles.find((r) => r.id !== 'role-admin') || prev.roles[0];
+      const resolvedBizId = isAdminAccount
+        ? prev.businesses.some((b) => b.id === prev.currentBusinessId)
+          ? prev.currentBusinessId
+          : prev.businesses[0]?.id || 'biz-1'
+        : accessProfile?.businessId ||
+          sessionRes.businessId ||
+          targetUser?.businessId ||
+          prev.businesses[0]?.id ||
+          'biz-1';
+
+      const nextRoles = ensureRoleInList(
+        prev.roles,
+        resolvedRoleId,
+        resolvedPermissions,
+        resolvedBizId
+      );
 
       if (targetUser) {
         const updatedTarget: User = {
           ...targetUser,
+          name: profile.displayName?.trim() || sessionRes.name || targetUser.name,
           firebaseUid: resolvedUid || targetUser.firebaseUid,
           avatar: profile.photoURL || targetUser.avatar,
-          roleId: isAdminAccount ? adminRole?.id || 'role-admin' : targetUser.roleId,
-          isActive: isAdminAccount ? true : targetUser.isActive,
-          locationIds: isAdminAccount
-            ? ['all']
-            : targetUser.locationIds,
+          businessId: isAdminAccount ? targetUser.businessId : resolvedBizId,
+          roleId: resolvedRoleId,
+          isActive: isAdminAccount
+            ? true
+            : accessProfile
+            ? accessProfile.isActive
+            : targetUser.isActive,
+          locationIds: resolvedLocationIds,
         };
         const updatedUsers = prev.users.map((u) => (u.id === targetUser.id ? updatedTarget : u));
-        const prevBizExists = prev.businesses.some((b) => b.id === prev.currentBusinessId);
-        const canKeepPrevBiz =
-          prevBizExists && (isAdminAccount || updatedTarget.roleId === 'role-admin');
-        const resolvedBizId = canKeepPrevBiz
-          ? prev.currentBusinessId
-          : updatedTarget.businessId || prev.currentBusinessId;
         const next: ERPState = {
           ...prev,
+          roles: nextRoles,
           users: updatedUsers,
           currentUserId: updatedTarget.id,
           currentBusinessId: resolvedBizId,
@@ -1139,6 +1288,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (u) => u && u.id === 'usr-firebase-admin' && u.email?.trim().toLowerCase() !== normalizedEmail
       );
       const resolvedUserId =
+        accessProfile?.userId ||
         sessionRes.userId ||
         (isAdminAccount
           ? defaultAdminIdTaken
@@ -1148,14 +1298,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const newUser: User = {
         id: resolvedUserId,
-        businessId: prev.businesses[0]?.id || 'biz-1',
+        businessId: resolvedBizId,
         name:
           profile.displayName?.trim() ||
+          sessionRes.name ||
           (isAdminAccount ? 'Administrateur Firebase' : profile.email.split('@')[0] || 'Utilisateur'),
         email: profile.email.trim(),
         firebaseUid: resolvedUid,
-        roleId: isAdminAccount ? adminRole?.id || 'role-admin' : sessionRes.roleId || cashierRole?.id || 'role-cashier',
-        locationIds: isAdminAccount ? ['all'] : [],
+        roleId: resolvedRoleId,
+        locationIds: resolvedLocationIds,
         phone: '',
         isActive: true,
         status: 'active',
@@ -1164,6 +1315,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const next: ERPState = {
         ...prev,
+        roles: nextRoles,
         users: [...prev.users, newUser],
         currentUserId: newUser.id,
         currentBusinessId: newUser.businessId,
@@ -1173,6 +1325,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       saveERPState(next);
       return next;
     });
+
+    if (isAdminAccount) {
+      syncServerDirectorySnapshot(stateRef.current);
+    }
 
     return { success: true };
   };
@@ -1213,11 +1369,35 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setFirebaseAuthUid(auth.currentUser.uid);
       }
 
+      const accessProfile = auth.currentUser
+        ? await fetchCurrentUserAccessProfile().catch(() => null)
+        : null;
+
       const isAdminAccount = isFirebaseAdminAccount({
         uid: resolvedFbUid,
         email: normalizedEmail,
-        userId: serverAuth.userId,
+        userId: accessProfile?.userId || serverAuth.userId,
       });
+
+      if (!isAdminAccount && accessProfile && accessProfile.isActive === false) {
+        await firebaseSignOut(auth).catch(() => {});
+        void revokeServerSession();
+        return {
+          success: false,
+          error: 'Email ou mot de passe incorrect. Veuillez vérifier vos identifiants.',
+        };
+      }
+
+      const resolvedRoleId = isAdminAccount
+        ? 'role-admin'
+        : accessProfile?.roleId || serverAuth.roleId || 'role-cashier';
+      const resolvedPermissions =
+        accessProfile?.permissions && accessProfile.permissions.length > 0
+          ? accessProfile.permissions
+          : serverAuth.permissions;
+      const resolvedLocationIds = isAdminAccount
+        ? ['all']
+        : accessProfile?.locationIds || serverAuth.locationIds;
 
       suppressMutationTrackingRef.current = true;
       setState((prev) => {
@@ -1229,26 +1409,41 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               u.email?.trim().toLowerCase() === normalizedEmail)
         );
 
-        const adminRoleId =
-          prev.roles.find((r) => r.id === 'role-admin' || r.name.toLowerCase().includes('admin'))?.id ||
-          'role-admin';
+        const resolvedBizId = isAdminAccount
+          ? prev.businesses.some((b) => b.id === prev.currentBusinessId)
+            ? prev.currentBusinessId
+            : prev.businesses[0]?.id || 'biz-1'
+          : accessProfile?.businessId ||
+            serverAuth.businessId ||
+            matched?.businessId ||
+            prev.businesses[0]?.id ||
+            'biz-1';
+
+        const nextRoles = ensureRoleInList(
+          prev.roles,
+          resolvedRoleId,
+          resolvedPermissions,
+          resolvedBizId
+        );
 
         if (matched) {
           const updatedMatched: User = {
             ...matched,
+            name: serverAuth.name || matched.name,
             firebaseUid: resolvedFbUid || matched.firebaseUid,
-            roleId: isAdminAccount ? adminRoleId : matched.roleId,
-            isActive: isAdminAccount ? true : matched.isActive,
+            businessId: isAdminAccount ? matched.businessId : resolvedBizId,
+            roleId: resolvedRoleId,
+            locationIds: resolvedLocationIds || matched.locationIds,
+            isActive: isAdminAccount
+              ? true
+              : accessProfile
+              ? accessProfile.isActive
+              : true,
           };
           const nextUsers = prev.users.map((u) => (u.id === matched.id ? updatedMatched : u));
-          const prevBizExists = prev.businesses.some((b) => b.id === prev.currentBusinessId);
-          const canKeepPrevBiz =
-            prevBizExists && (isAdminAccount || updatedMatched.roleId === 'role-admin');
-          const resolvedBizId = canKeepPrevBiz
-            ? prev.currentBusinessId
-            : updatedMatched.businessId || serverAuth.businessId || prev.currentBusinessId;
           const next: ERPState = {
             ...prev,
+            roles: nextRoles,
             users: nextUsers,
             currentUserId: updatedMatched.id,
             currentBusinessId: resolvedBizId,
@@ -1260,18 +1455,21 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         const newUser: User = {
-          id: serverAuth.userId!,
-          businessId: serverAuth.businessId || prev.businesses[0]?.id || 'biz-1',
-          name: isAdminAccount ? 'Administrateur Firebase' : trimmedEmail.split('@')[0] || 'Utilisateur',
+          id: accessProfile?.userId || serverAuth.userId!,
+          businessId: resolvedBizId,
+          name:
+            serverAuth.name ||
+            (isAdminAccount ? 'Administrateur Firebase' : trimmedEmail.split('@')[0] || 'Utilisateur'),
           email: trimmedEmail,
           firebaseUid: resolvedFbUid,
-          roleId: isAdminAccount ? adminRoleId : serverAuth.roleId || 'role-cashier',
-          locationIds: isAdminAccount ? ['all'] : [],
+          roleId: resolvedRoleId,
+          locationIds: resolvedLocationIds || [],
           isActive: true,
           status: 'active',
         };
         const next: ERPState = {
           ...prev,
+          roles: nextRoles,
           users: [...prev.users, newUser],
           currentUserId: newUser.id,
           currentBusinessId: newUser.businessId,
@@ -1281,6 +1479,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         saveERPState(next);
         return next;
       });
+
+      if (isAdminAccount) {
+        syncServerDirectorySnapshot(stateRef.current);
+      }
 
       return { success: true };
     }
@@ -1436,33 +1638,88 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           email: res.email,
           userId: res.userId,
         });
-        // Align client active user strictly with server-verified session identity
+        // Align client active user & role strictly with server-verified session identity
         if (res.userId) {
           setState((prev) => {
-            const matched = prev.users.find((u) => u && u.id === res.userId);
-            if (!matched) return prev;
-            const needsAdminSync =
-              isServerFbAdmin &&
-              (matched.roleId !== 'role-admin' ||
-                (res.firebaseUid && matched.firebaseUid !== res.firebaseUid));
-            if (prev.currentUserId === res.userId && !needsAdminSync) return prev;
-            const nextUsers = needsAdminSync
-              ? prev.users.map((u) =>
-                  u.id === matched.id
-                    ? {
-                        ...u,
-                        roleId: 'role-admin',
-                        firebaseUid: res.firebaseUid || u.firebaseUid,
-                        isActive: true,
-                      }
-                    : u
-                )
-              : prev.users;
+            const matched = prev.users.find(
+              (u) =>
+                u &&
+                (u.id === res.userId ||
+                  (res.email && u.email?.trim().toLowerCase() === res.email.trim().toLowerCase()))
+            );
+            const resolvedRoleId = isServerFbAdmin
+              ? 'role-admin'
+              : res.roleId || matched?.roleId || 'role-cashier';
+            const resolvedBizId = isServerFbAdmin
+              ? matched?.businessId || res.businessId || prev.currentBusinessId
+              : res.businessId || matched?.businessId || prev.currentBusinessId;
+            const resolvedLocations = isServerFbAdmin
+              ? ['all']
+              : res.locationIds || matched?.locationIds || [];
+
+            const nextRoles = ensureRoleInList(
+              prev.roles,
+              resolvedRoleId,
+              res.permissions,
+              resolvedBizId
+            );
+
+            if (!matched) {
+              const createdUser: User = {
+                id: res.userId!,
+                businessId: resolvedBizId,
+                name: res.name || (res.email ? res.email.split('@')[0] : 'Utilisateur'),
+                email: res.email || '',
+                firebaseUid: res.firebaseUid,
+                roleId: resolvedRoleId,
+                locationIds: resolvedLocations,
+                isActive: true,
+                status: 'active',
+              };
+              const next: ERPState = {
+                ...prev,
+                roles: nextRoles,
+                users: [...prev.users, createdUser],
+                currentUserId: createdUser.id,
+                currentBusinessId: resolvedBizId,
+                currentLocationId: resolveLocationForUser(createdUser, prev.currentLocationId),
+              };
+              suppressMutationTrackingRef.current = true;
+              saveERPState(next);
+              return next;
+            }
+
+            const needsSync =
+              prev.currentUserId !== matched.id ||
+              matched.roleId !== resolvedRoleId ||
+              (!isServerFbAdmin && res.businessId && matched.businessId !== res.businessId) ||
+              (res.firebaseUid && matched.firebaseUid !== res.firebaseUid) ||
+              nextRoles !== prev.roles;
+
+            if (!needsSync) return prev;
+
+            const nextUsers = prev.users.map((u) =>
+              u.id === matched.id
+                ? {
+                    ...u,
+                    businessId: resolvedBizId,
+                    roleId: resolvedRoleId,
+                    locationIds: resolvedLocations,
+                    firebaseUid: res.firebaseUid || u.firebaseUid,
+                    isActive: true,
+                  }
+                : u
+            );
             const next: ERPState = {
               ...prev,
+              roles: nextRoles,
               users: nextUsers,
               currentUserId: matched.id,
-              currentBusinessId: matched.businessId || prev.currentBusinessId,
+              currentBusinessId: resolvedBizId,
+              currentLocationId: resolveLocationForUser(
+                { ...matched, locationIds: resolvedLocations },
+                prev.currentLocationId
+              ),
             };
             suppressMutationTrackingRef.current = true;
             saveERPState(next);
@@ -1698,6 +1955,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (auth.currentUser && newUser.firebaseUid) {
         void syncUserAccessDirectory(extractSharedERPData(next), targetBizId).catch(() => {});
       }
+      syncServerDirectorySnapshot(next);
       return next;
     });
     return newUser;
@@ -1737,6 +1995,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (auth.currentUser && nextUser.firebaseUid) {
         void syncUserAccessDirectory(extractSharedERPData(next), nextUser.businessId).catch(() => {});
       }
+      syncServerDirectorySnapshot(next);
       return next;
     });
   };
@@ -1752,10 +2011,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!isFirebaseAdmin && targetUser?.firebaseUid === FIREBASE_ADMIN_UID) {
         return prev;
       }
-      return {
+      const next = {
         ...prev,
         users: prev.users.filter((u) => u.id !== userId),
       };
+      syncServerDirectorySnapshot(next, true);
+      return next;
     });
   };
 
@@ -1770,7 +2031,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: `role-${Date.now()}`,
       isPredefined: false,
     };
-    setState((prev) => ({ ...prev, roles: [...prev.roles, newRole] }));
+    setState((prev) => {
+      const next = { ...prev, roles: [...prev.roles, newRole] };
+      syncServerDirectorySnapshot(next);
+      return next;
+    });
   };
 
   const updateRole = (role: Role) => {
@@ -1788,6 +2053,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (auth.currentUser) {
         void syncUserAccessDirectory(extractSharedERPData(next), currentBusiness.id).catch(() => {});
       }
+      syncServerDirectorySnapshot(next);
       return next;
     });
   };
@@ -1796,10 +2062,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!hasPermission('manage_roles')) return;
     if (roleId === 'role-admin') return;
     queueCloudEntityDeletions([{ collection: 'roles', id: roleId }]);
-    setState((prev) => ({
-      ...prev,
-      roles: prev.roles.filter((r) => r.id !== roleId),
-    }));
+    setState((prev) => {
+      const next = {
+        ...prev,
+        roles: prev.roles.filter((r) => r.id !== roleId),
+      };
+      syncServerDirectorySnapshot(next);
+      return next;
+    });
   };
 
   const addContact = (contact: Omit<Contact, 'id' | 'currentBalance'>) => {

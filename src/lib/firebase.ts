@@ -286,7 +286,6 @@ export async function syncUserAccessDirectory(
 ): Promise<void> {
   if (!auth.currentUser) return;
   const isRoot = isCurrentFirebaseRootAdmin();
-  if (!isRoot && !auth.currentUser.emailVerified) return;
 
   const usersToSync = (shared.users || []).filter((u) => {
     if (!u || !u.firebaseUid || !VALID_ID_REGEX.test(u.firebaseUid)) return false;
@@ -444,7 +443,6 @@ export async function flushQueuedEntityDeletionsToFirestore(options?: {
   if (queued.length === 0) return;
 
   const isRoot = options?.isRoot ?? isCurrentFirebaseRootAdmin();
-  if (!isRoot && !auth.currentUser.emailVerified) return;
 
   let accessProfile = options?.accessProfile;
   if (!isRoot && accessProfile === undefined) {
@@ -545,9 +543,6 @@ async function saveERPStateToCloudInternal(
     }
 
     const isRoot = isCurrentFirebaseRootAdmin();
-    if (!isRoot && !auth.currentUser.emailVerified) {
-      return { ok: false, error: 'Adresse email Firebase non vérifiée.' };
-    }
 
     const rawShared: ERPSharedData =
       'isAuthenticated' in state ? extractSharedERPData(state as ERPState) : (state as ERPSharedData);
@@ -565,12 +560,22 @@ async function saveERPStateToCloudInternal(
     const updatedAt = explicitUpdatedAt || new Date().toISOString();
 
     if (!isRoot) {
-      targetDocId = resolvedBusinessId;
+      const accessProfile = await fetchCurrentUserAccessProfile();
+      if (!accessProfile || !accessProfile.isActive) {
+        return { ok: false, error: 'Profil d’accès Firestore introuvable ou inactif.' };
+      }
+      targetDocId = accessProfile.businessId || resolvedBusinessId;
       path = `${CLOUD_STATE_COLLECTION}/${targetDocId}`;
-      const tenantData = extractTenantSharedData(sanitizedShared, resolvedBusinessId);
+      const tenantData = extractTenantSharedData(sanitizedShared, targetDocId);
       const payload = JSON.stringify(tenantData);
-      await writeERPStatePayloadDoc(targetDocId, resolvedBusinessId, payload, updatedAt);
-      await flushQueuedEntityDeletionsToFirestore({ isRoot: false }).catch(() => {});
+      await writeERPStatePayloadDoc(targetDocId, targetDocId, payload, updatedAt);
+      if (
+        accessProfile.permissions.includes('manage_users') &&
+        accessProfile.permissions.includes('manage_roles')
+      ) {
+        await syncUserAccessDirectory(sanitizedShared, targetDocId).catch(() => {});
+      }
+      await flushQueuedEntityDeletionsToFirestore({ isRoot: false, accessProfile }).catch(() => {});
       return { ok: true };
     }
 
@@ -629,11 +634,11 @@ export async function loadERPStateFromCloudDetailed(
     let accessProfile: CloudUserAccessProfile | null = null;
 
     if (!isRoot) {
-      if (!auth.currentUser.emailVerified) {
-        return { status: 'error', data: null, accessProfile: null };
-      }
       accessProfile = await fetchCurrentUserAccessProfile();
-      targetDocId = accessProfile?.businessId || preferredBusinessId || 'biz-1';
+      if (!accessProfile || !accessProfile.isActive) {
+        return { status: 'missing', data: null, accessProfile };
+      }
+      targetDocId = accessProfile.businessId || preferredBusinessId || 'biz-1';
       path = `${CLOUD_STATE_COLLECTION}/${targetDocId}`;
     }
 
@@ -683,11 +688,11 @@ export function subscribeToERPStateCloud(
   }
 
   const isRoot = isCurrentFirebaseRootAdmin();
-  if (!isRoot && !auth.currentUser.emailVerified) {
+  if (!isRoot && !preferredBusinessId) {
     return () => {};
   }
 
-  const targetDocId = isRoot ? CLOUD_MASTER_DOC_ID : (preferredBusinessId || 'biz-1');
+  const targetDocId = isRoot ? CLOUD_MASTER_DOC_ID : preferredBusinessId!;
   const docRef = doc(db, CLOUD_STATE_COLLECTION, targetDocId);
   const path = `${CLOUD_STATE_COLLECTION}/${targetDocId}`;
   let snapshotSeq = 0;
@@ -752,9 +757,6 @@ export async function syncAllEntitiesToFirestore(
     }
 
     const isRoot = isCurrentFirebaseRootAdmin();
-    if (!isRoot && !auth.currentUser.emailVerified) {
-      throw new Error('Veuillez vérifier votre adresse email avant de synchroniser avec Firestore.');
-    }
 
     let accessProfile: CloudUserAccessProfile | null = null;
     if (!isRoot) {
@@ -1369,7 +1371,7 @@ export async function syncAllEntitiesToFirestore(
 export async function getFirestoreCollectionsStats(state: ERPState): Promise<FirestoreEntityStats[]> {
   const isRoot = isCurrentFirebaseRootAdmin();
   let accessProfile: CloudUserAccessProfile | null = null;
-  if (!isRoot && auth.currentUser?.emailVerified) {
+  if (!isRoot && auth.currentUser) {
     accessProfile = await fetchCurrentUserAccessProfile();
   }
 

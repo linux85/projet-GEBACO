@@ -58,8 +58,9 @@ service cloud.firestore {
     }
 
     function isActiveMember() {
-      return isEmailVerified() &&
+      return isSignedIn() &&
         hasAccessDoc() &&
+        accessDoc().uid == request.auth.uid &&
         accessDoc().isActive == true;
     }
 
@@ -828,7 +829,7 @@ service cloud.firestore {
     match /roles/{roleId} {
       allow get: if isValidId(roleId) && resource != null && (
         isAdmin() ||
-        (!('businessId' in existing()) || existing().businessId == null || isActiveAccessMember(existing().businessId))
+        (isActiveMember() && (!('businessId' in existing()) || existing().businessId == null || existing().businessId == accessDoc().businessId))
       );
       allow list: if isRootAdmin() || (
         isActiveMember() &&
