@@ -784,7 +784,7 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isValidId(userId) && resource != null && (
         isAdmin() ||
-        (isEmailVerified() && ('firebaseUid' in existing()) && existing().firebaseUid == request.auth.uid) ||
+        ((isEmailVerified() || isActiveMember()) && ('firebaseUid' in existing()) && existing().firebaseUid == request.auth.uid) ||
         ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_users'))
       );
       allow list: if isRootAdmin() || (
@@ -795,8 +795,15 @@ service cloud.firestore {
       allow create: if isValidId(userId) &&
         isValidUser(incoming()) &&
         incoming().id == userId &&
-        hasTenantPerm(incoming().businessId, 'manage_users') &&
-        (incoming().roleId != 'role-admin' || isAdmin() || hasTenantPerm(incoming().businessId, 'manage_roles'));
+        (
+          isAdmin() ||
+          (
+            userId != 'usr-firebase-admin' &&
+            (!('firebaseUid' in incoming()) || incoming().firebaseUid != 'wepPnaRsYuW3kHDuNBTQdjMZLNj1') &&
+            hasTenantPerm(incoming().businessId, 'manage_users') &&
+            (incoming().roleId != 'role-admin' || hasTenantPerm(incoming().businessId, 'manage_roles'))
+          )
+        );
       allow update: if isValidId(userId) &&
         isValidUser(incoming()) &&
         incoming().id == userId &&
@@ -804,6 +811,8 @@ service cloud.firestore {
         (
           isAdmin() ||
           (
+            userId != 'usr-firebase-admin' &&
+            (!('firebaseUid' in existing()) || existing().firebaseUid != 'wepPnaRsYuW3kHDuNBTQdjMZLNj1') &&
             'businessId' in existing() &&
             incoming().businessId == existing().businessId &&
             (
@@ -812,7 +821,7 @@ service cloud.firestore {
                 (incoming().roleId == existing().roleId || hasTenantPerm(existing().businessId, 'manage_roles'))
               ) ||
               (
-                isEmailVerified() &&
+                (isEmailVerified() || isActiveMember()) &&
                 ('firebaseUid' in existing()) &&
                 existing().firebaseUid == request.auth.uid &&
                 incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'avatar'])
@@ -821,7 +830,15 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(userId) &&
-        (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_users'))) &&
+        (
+          isAdmin() ||
+          (
+            userId != 'usr-firebase-admin' &&
+            (!('firebaseUid' in existing()) || existing().firebaseUid != 'wepPnaRsYuW3kHDuNBTQdjMZLNj1') &&
+            'businessId' in existing() &&
+            hasTenantPerm(existing().businessId, 'manage_users')
+          )
+        ) &&
         (!('firebaseUid' in existing()) || existing().firebaseUid != request.auth.uid);
     }
 

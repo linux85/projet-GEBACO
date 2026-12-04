@@ -828,7 +828,7 @@ export async function syncAllEntitiesToFirestore(
         chunk.forEach((item) => {
           const cleanItem = stripUndefinedFields(item);
           const docRef = doc(db, collectionName, item.id);
-          batch.set(docRef, cleanItem, { merge: true });
+          batch.set(docRef, cleanItem);
         });
         try {
           await batch.commit();
@@ -939,26 +939,69 @@ export async function syncAllEntitiesToFirestore(
     }
 
     if (canSync(['manage_users'])) {
-      const syncableUsers = sanitizeUsersForCloud(filterByTenant(state.users)).map((u: any) =>
-        pickAllowedFields(
-          {
-            ...u,
-            businessId: sanitizeIdOrFallback(u.businessId, activeBizId),
-            name: String(u.name || u.email || 'Utilisateur').slice(0, 200),
-            email: String(u.email || 'user@gebaco.local').slice(0, 254),
-            roleId: sanitizeIdOrFallback(u.roleId, 'role-cashier'),
-            firebaseUid: sanitizeOptId(u.firebaseUid),
-          },
-          [
-            'id', 'businessId', 'name', 'email', 'firebaseUid',
-            'hasPassword', 'passwordUpdatedAt', 'roleId', 'locationIds',
-            'phone', 'isActive', 'status', 'avatar', 'twoFactorEnabled',
-          ]
-        )
-      );
+      const canAssignAdminRole = isRoot || canSync(['manage_roles']);
+      const syncableUsers = sanitizeUsersForCloud(filterByTenant(state.users))
+        .filter((u: any) => {
+          if (isRoot) return true;
+          if (
+            u.id === 'usr-firebase-admin' ||
+            isFirebaseAdminAccount({ uid: u.firebaseUid, email: u.email, userId: u.id })
+          ) {
+            return false;
+          }
+          if (!canAssignAdminRole && u.roleId === 'role-admin') {
+            return false;
+          }
+          return true;
+        })
+        .map((u: any) => {
+          const isActiveVal = u.isActive !== false;
+          return pickAllowedFields(
+            {
+              ...u,
+              businessId: sanitizeIdOrFallback(u.businessId, activeBizId),
+              name: String(u.name || u.email || 'Utilisateur').trim().slice(0, 200) || 'Utilisateur',
+              email: String(u.email || 'user@gebaco.local').trim().slice(0, 254) || 'user@gebaco.local',
+              roleId: sanitizeIdOrFallback(u.roleId, 'role-cashier'),
+              firebaseUid: sanitizeOptId(u.firebaseUid),
+              hasPassword: Boolean(u.hasPassword),
+              passwordUpdatedAt:
+                typeof u.passwordUpdatedAt === 'string' && u.passwordUpdatedAt.trim()
+                  ? u.passwordUpdatedAt.trim().slice(0, 64)
+                  : undefined,
+              locationIds: Array.isArray(u.locationIds)
+                ? u.locationIds
+                    .filter((id: unknown) => typeof id === 'string' && VALID_ID_REGEX.test(id))
+                    .slice(0, 100)
+                : [],
+              phone:
+                u.phone !== undefined && u.phone !== null && String(u.phone).trim() !== ''
+                  ? String(u.phone).trim().slice(0, 40)
+                  : undefined,
+              isActive: isActiveVal,
+              status:
+                u.status === 'active' || u.status === 'inactive'
+                  ? u.status
+                  : isActiveVal
+                  ? 'active'
+                  : 'inactive',
+              avatar:
+                typeof u.avatar === 'string' && u.avatar.length <= 900000 ? u.avatar : undefined,
+              twoFactorEnabled: Boolean(u.twoFactorEnabled),
+            },
+            [
+              'id', 'businessId', 'name', 'email', 'firebaseUid',
+              'hasPassword', 'passwordUpdatedAt', 'roleId', 'locationIds',
+              'phone', 'isActive', 'status', 'avatar', 'twoFactorEnabled',
+            ]
+          );
+        });
       await syncCollection('users', syncableUsers, 'Utilisateurs', {
         canDeleteDoc: (docData) =>
-          !docData?.firebaseUid || docData.firebaseUid !== auth.currentUser?.uid,
+          (!docData?.firebaseUid || docData.firebaseUid !== auth.currentUser?.uid) &&
+          docData?.id !== 'usr-firebase-admin' &&
+          docData?.firebaseUid !== FIREBASE_ADMIN_UID &&
+          (canAssignAdminRole || docData?.roleId !== 'role-admin'),
       });
     }
 
