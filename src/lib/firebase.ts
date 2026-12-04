@@ -1228,10 +1228,13 @@ export async function syncAllEntitiesToFirestore(
               productId: sanitizeIdOrFallback(a.productId, 'prd-1'),
               variationId: sanitizeOptId(a.variationId),
               quantity: safeNonNegNum(a.quantity),
+              userId: sanitizeOptId(a.userId),
+              externalReference: a.externalReference ? String(a.externalReference).slice(0, 128) : undefined,
             },
             [
               'id', 'businessId', 'locationId', 'referenceNo', 'date',
               'type', 'productId', 'variationId', 'quantity', 'reason',
+              'userId', 'externalReference',
             ]
           )
         );

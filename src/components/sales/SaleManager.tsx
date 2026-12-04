@@ -1,42 +1,115 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { useERP } from '../../context/ERPContext';
 import { Sale, SaleStatus, PaymentStatus, PaymentMethod, SaleItem, Product } from '../../types';
 import { DailySalesTracker } from '../reports/DailySalesTracker';
 import { usePagination } from '../../hooks/usePagination';
 import { Pagination } from '../common/Pagination';
+import { SaleExportModal } from './SaleExportModal';
+import { SaleImportModal } from './SaleImportModal';
+import { filterSalesList, isWalkInCustomer } from '../../lib/saleImportExport';
 import {
   FileText,
   Search,
   Printer,
   CheckCircle2,
-  Clock,
   X,
   Edit2,
   Trash2,
   AlertTriangle,
-  DollarSign,
   Calendar,
   CalendarDays,
-  MapPin,
-  User,
-  Tag,
   Plus,
   Minus,
-  Package,
   ShoppingBag,
-  ArrowRight,
-  Sparkles,
+  Download,
+  Upload,
+  RotateCcw,
 } from 'lucide-react';
 
 export const SaleManager: React.FC = () => {
-  const { state, currentBusiness, updateSaleStatus, updateSale, deleteSale } = useERP();
+  const {
+    state,
+    currentBusiness,
+    currentUser,
+    hasPermission,
+    isFirebaseAdmin,
+    updateSaleStatus,
+    updateSale,
+    deleteSale,
+  } = useERP();
 
   const [activeSalesTab, setActiveSalesTab] = useState<'history' | 'daily_tracking'>('history');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedStatus, setSelectedStatus] = useState<string>('all');
+  const [selectedStatus, setSelectedStatus] = useState<'all' | 'final' | 'quotation'>('all');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [locationFilter, setLocationFilter] = useState<string>('all');
+  const [customerFilter, setCustomerFilter] = useState<string>('all');
+  const [sellerFilter, setSellerFilter] = useState<string>('all');
+
+  const [selectedSaleIds, setSelectedSaleIds] = useState<string[]>([]);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [feedbackBanner, setFeedbackBanner] = useState<{
+    type: 'success' | 'info';
+    text: string;
+  } | null>(null);
+
   const [selectedSaleForPrint, setSelectedSaleForPrint] = useState<Sale | null>(null);
   const [editingSale, setEditingSale] = useState<Sale | null>(null);
   const [deletingSale, setDeletingSale] = useState<Sale | null>(null);
+
+  // RBAC & store isolation
+  const allowedLocationIds = useMemo(() => {
+    if (isFirebaseAdmin) return undefined;
+    if (
+      Array.isArray(currentUser?.locationIds) &&
+      currentUser.locationIds.length > 0 &&
+      !currentUser.locationIds.includes('all')
+    ) {
+      return currentUser.locationIds;
+    }
+    return undefined;
+  }, [isFirebaseAdmin, currentUser]);
+
+  const authorizedLocations = useMemo(() => {
+    const bizLocs = state.locations.filter((l) => l.businessId === currentBusiness.id);
+    if (!allowedLocationIds) return bizLocs;
+    const set = new Set(allowedLocationIds);
+    return bizLocs.filter((l) => set.has(l.id));
+  }, [state.locations, currentBusiness.id, allowedLocationIds]);
+
+  const canExportSales =
+    isFirebaseAdmin ||
+    hasPermission('view_sales') ||
+    hasPermission('manage_sales') ||
+    hasPermission('access_pos') ||
+    hasPermission('view_reports');
+
+  const canImportSales =
+    isFirebaseAdmin ||
+    (hasPermission('manage_sales') &&
+      (hasPermission('adjust_stock') ||
+        hasPermission('manage_settings') ||
+        hasPermission('manage_businesses')));
+
+  const canManageSales = isFirebaseAdmin || hasPermission('manage_sales');
+  const canDeleteSales =
+    isFirebaseAdmin ||
+    (hasPermission('manage_sales') &&
+      (hasPermission('manage_settings') || hasPermission('manage_businesses')));
+
+  useEffect(() => {
+    if (allowedLocationIds && authorizedLocations.length === 1) {
+      setLocationFilter(authorizedLocations[0].id);
+    } else if (
+      allowedLocationIds &&
+      locationFilter !== 'all' &&
+      !allowedLocationIds.includes(locationFilter)
+    ) {
+      setLocationFilter('all');
+    }
+  }, [allowedLocationIds, authorizedLocations, locationFilter]);
 
   // Edit form states
   const [editInvoiceNo, setEditInvoiceNo] = useState('');
@@ -260,25 +333,129 @@ export const SaleManager: React.FC = () => {
     setDeletingSale(null);
   };
 
-  const filteredSales = state.sales.filter((s) => {
-    if (s.businessId !== currentBusiness.id) return false;
-    if (selectedStatus !== 'all' && s.status !== selectedStatus) return false;
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      const customer = state.contacts.find((c) => c.id === s.customerId);
-      return (
-        s.invoiceNo.toLowerCase().includes(q) ||
-        (customer && customer.name.toLowerCase().includes(q))
-      );
-    }
-    return true;
-  });
+  const businessSales = useMemo(
+    () => state.sales.filter((s) => s.businessId === currentBusiness.id),
+    [state.sales, currentBusiness.id]
+  );
+
+  const businessCustomers = useMemo(
+    () =>
+      state.contacts.filter(
+        (c) =>
+          c.businessId === currentBusiness.id &&
+          (c.type === 'customer' || c.type === 'both')
+      ),
+    [state.contacts, currentBusiness.id]
+  );
+
+  const businessSellers = useMemo(
+    () => state.users.filter((u) => u.businessId === currentBusiness.id),
+    [state.users, currentBusiness.id]
+  );
+
+  const businessProducts = useMemo(
+    () => state.products.filter((p) => p.businessId === currentBusiness.id),
+    [state.products, currentBusiness.id]
+  );
+
+  const filteredSales = useMemo(
+    () =>
+      filterSalesList(
+        businessSales,
+        state.contacts,
+        authorizedLocations,
+        businessSellers,
+        businessProducts,
+        {
+          locationId: locationFilter,
+          allowedLocationIds,
+          statusFilter: selectedStatus,
+          customerFilter,
+          sellerFilter,
+          startDate,
+          endDate,
+          searchQuery,
+        }
+      ),
+    [
+      businessSales,
+      state.contacts,
+      authorizedLocations,
+      businessSellers,
+      businessProducts,
+      locationFilter,
+      allowedLocationIds,
+      selectedStatus,
+      customerFilter,
+      sellerFilter,
+      startDate,
+      endDate,
+      searchQuery,
+    ]
+  );
 
   const salesPagination = usePagination({
     items: filteredSales,
     initialPageSize: 20,
-    resetDeps: [searchQuery, selectedStatus, activeSalesTab, currentBusiness.id],
+    resetDeps: [
+      searchQuery,
+      selectedStatus,
+      startDate,
+      endDate,
+      locationFilter,
+      customerFilter,
+      sellerFilter,
+      activeSalesTab,
+      currentBusiness.id,
+    ],
   });
+
+  useEffect(() => {
+    const validSet = new Set(filteredSales.map((s) => s.id));
+    setSelectedSaleIds((prev) => prev.filter((id) => validSet.has(id)));
+  }, [filteredSales]);
+
+  const currentPageSaleIds = salesPagination.paginatedItems.map((s) => s.id);
+  const allCurrentPageSelected =
+    currentPageSaleIds.length > 0 &&
+    currentPageSaleIds.every((id) => selectedSaleIds.includes(id));
+
+  const toggleSelectAllCurrentPage = () => {
+    if (allCurrentPageSelected) {
+      const pageSet = new Set(currentPageSaleIds);
+      setSelectedSaleIds((prev) => prev.filter((id) => !pageSet.has(id)));
+    } else {
+      setSelectedSaleIds((prev) => Array.from(new Set([...prev, ...currentPageSaleIds])));
+    }
+  };
+
+  const toggleSelectSale = (saleId: string) => {
+    setSelectedSaleIds((prev) =>
+      prev.includes(saleId) ? prev.filter((id) => id !== saleId) : [...prev, saleId]
+    );
+  };
+
+  const hasActiveFilters = Boolean(
+    searchQuery ||
+      selectedStatus !== 'all' ||
+      startDate ||
+      endDate ||
+      (locationFilter !== 'all' && !(allowedLocationIds && authorizedLocations.length === 1)) ||
+      customerFilter !== 'all' ||
+      sellerFilter !== 'all'
+  );
+
+  const resetFilters = () => {
+    setSearchQuery('');
+    setSelectedStatus('all');
+    setStartDate('');
+    setEndDate('');
+    if (!(allowedLocationIds && authorizedLocations.length === 1)) {
+      setLocationFilter('all');
+    }
+    setCustomerFilter('all');
+    setSellerFilter('all');
+  };
 
   const [onlyInStockInModal, setOnlyInStockInModal] = useState<boolean>(true);
 
@@ -354,7 +531,7 @@ export const SaleManager: React.FC = () => {
       ) : (
         <>
           {/* Header */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-900 p-4 rounded-2xl border border-slate-800">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-900 p-4 rounded-2xl border border-slate-800">
             <div className="flex items-center space-x-3 min-w-0">
               <div className="p-2.5 bg-emerald-600/20 text-emerald-400 rounded-xl border border-emerald-500/30 shrink-0">
                 <FileText className="w-6 h-6" />
@@ -362,52 +539,237 @@ export const SaleManager: React.FC = () => {
               <div className="min-w-0">
                 <h2 className="text-base sm:text-lg font-bold">Historique des Ventes & Devis Provisoires</h2>
                 <p className="text-xs text-slate-400">
-                  Gérez, modifiez, ajoutez ou supprimez des articles dans vos factures et devis avec synchronisation instantanée des stocks.
+                  Gérez, filtrez, exportez et importez vos factures et devis avec traçabilité des stocks.
                 </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {canExportSales && (
+                <button
+                  type="button"
+                  onClick={() => setShowExportModal(true)}
+                  className="flex-1 sm:flex-initial min-h-[44px] sm:min-h-[40px] px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs flex items-center justify-center space-x-2 shadow-md shadow-emerald-950/50 transition-all whitespace-nowrap"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>
+                    Exporter{selectedSaleIds.length > 0 ? ` (${selectedSaleIds.length})` : ''}
+                  </span>
+                </button>
+              )}
+
+              {canImportSales && (
+                <button
+                  type="button"
+                  onClick={() => setShowImportModal(true)}
+                  className="flex-1 sm:flex-initial min-h-[44px] sm:min-h-[40px] px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs flex items-center justify-center space-x-2 shadow-md shadow-blue-950/50 transition-all whitespace-nowrap"
+                >
+                  <Upload className="w-4 h-4 shrink-0" />
+                  <span>Importer</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {feedbackBanner && (
+            <div className="bg-emerald-950/60 border border-emerald-700/70 text-emerald-200 px-4 py-3 rounded-xl flex items-center justify-between gap-3 text-xs">
+              <div className="flex items-center space-x-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span className="font-semibold">{feedbackBanner.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFeedbackBanner(null)}
+                className="text-emerald-300 hover:text-white p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Complete Multi-Criteria Filter Bar */}
+          <div className="bg-slate-900 p-3.5 rounded-xl border border-slate-800 space-y-3">
+            <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+              <div className="flex items-center space-x-1 bg-slate-800 p-1 rounded-lg overflow-x-auto">
+                <button
+                  type="button"
+                  onClick={() => setSelectedStatus('all')}
+                  className={`px-3 min-h-[38px] sm:min-h-[32px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    selectedStatus === 'all' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Toutes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedStatus('final')}
+                  className={`px-3 min-h-[38px] sm:min-h-[32px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    selectedStatus === 'final' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Ventes validées
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedStatus('quotation')}
+                  className={`px-3 min-h-[38px] sm:min-h-[32px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    selectedStatus === 'quotation' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Devis provisoires
+                </button>
+              </div>
+
+              <div className="relative flex-1 lg:max-w-md w-full">
+                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Rechercher par N° document, client, vendeur, SKU..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full min-h-[42px] sm:min-h-[36px] bg-slate-800 text-white pl-9 pr-3 py-1.5 rounded-lg border border-slate-700 text-xs focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 items-end text-xs">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                  Date début
+                </label>
+                <div className="relative">
+                  <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    className="w-full min-h-[40px] sm:min-h-[34px] bg-slate-800 text-white pl-8 pr-2 py-1.5 rounded-lg border border-slate-700 text-xs focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                  Date fin
+                </label>
+                <div className="relative">
+                  <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="date"
+                    value={endDate}
+                    onChange={(e) => setEndDate(e.target.value)}
+                    className="w-full min-h-[40px] sm:min-h-[34px] bg-slate-800 text-white pl-8 pr-2 py-1.5 rounded-lg border border-slate-700 text-xs focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                  Magasin
+                </label>
+                <select
+                  value={locationFilter}
+                  onChange={(e) => setLocationFilter(e.target.value)}
+                  disabled={Boolean(allowedLocationIds && authorizedLocations.length <= 1)}
+                  className="w-full min-h-[40px] sm:min-h-[34px] bg-slate-800 text-white px-2.5 py-1.5 rounded-lg border border-slate-700 text-xs font-semibold focus:ring-2 focus:ring-emerald-500 focus:outline-none disabled:opacity-70"
+                >
+                  {(!allowedLocationIds || authorizedLocations.length > 1) && (
+                    <option value="all">
+                      {allowedLocationIds ? 'Mes magasins autorisés' : 'Tous les magasins'}
+                    </option>
+                  )}
+                  {authorizedLocations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                  Client
+                </label>
+                <select
+                  value={customerFilter}
+                  onChange={(e) => setCustomerFilter(e.target.value)}
+                  className="w-full min-h-[40px] sm:min-h-[34px] bg-slate-800 text-white px-2.5 py-1.5 rounded-lg border border-slate-700 text-xs font-semibold focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                >
+                  <option value="all">Tous les clients</option>
+                  <option value="walkin">Particuliers (Passage)</option>
+                  <option value="pro">Professionnels / Comptes</option>
+                  {businessCustomers
+                    .filter((c) => !isWalkInCustomer(c))
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                  Vendeur
+                </label>
+                <select
+                  value={sellerFilter}
+                  onChange={(e) => setSellerFilter(e.target.value)}
+                  className="w-full min-h-[40px] sm:min-h-[34px] bg-slate-800 text-white px-2.5 py-1.5 rounded-lg border border-slate-700 text-xs font-semibold focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                >
+                  <option value="all">Tous les vendeurs</option>
+                  {businessSellers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center justify-end">
+                {hasActiveFilters ? (
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    className="w-full min-h-[40px] sm:min-h-[34px] px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold flex items-center justify-center space-x-1.5 transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Réinitialiser</span>
+                  </button>
+                ) : (
+                  <div className="text-[11px] text-slate-400 font-semibold w-full text-right py-1.5">
+                    {filteredSales.length} document(s)
+                  </div>
+                )}
               </div>
             </div>
           </div>
 
-          {/* Filter Bar */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-slate-900 p-3 rounded-xl border border-slate-800">
-            <div className="flex items-center space-x-1 bg-slate-800 p-1 rounded-lg overflow-x-auto">
+          {selectedSaleIds.length > 0 && (
+            <div className="bg-blue-950/40 border border-blue-800/60 px-4 py-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center space-x-2 text-blue-200 font-semibold">
+                <span>
+                  {selectedSaleIds.length} document(s) sélectionné(s) sur {filteredSales.length} filtré(s).
+                </span>
+                {selectedSaleIds.length < filteredSales.length && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSaleIds(filteredSales.map((s) => s.id))}
+                    className="text-blue-400 hover:text-blue-300 underline font-bold"
+                  >
+                    Tout sélectionner ({filteredSales.length})
+                  </button>
+                )}
+              </div>
               <button
-                onClick={() => setSelectedStatus('all')}
-                className={`px-3 min-h-[38px] sm:min-h-[32px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  selectedStatus === 'all' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
-                }`}
+                type="button"
+                onClick={() => setSelectedSaleIds([])}
+                className="text-slate-300 hover:text-white text-[11px] underline"
               >
-                Toutes
-              </button>
-              <button
-                onClick={() => setSelectedStatus('final')}
-                className={`px-3 min-h-[38px] sm:min-h-[32px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  selectedStatus === 'final' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                Définitives
-              </button>
-              <button
-                onClick={() => setSelectedStatus('quotation')}
-                className={`px-3 min-h-[38px] sm:min-h-[32px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  selectedStatus === 'quotation' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                Devis
+                Effacer la sélection
               </button>
             </div>
-
-            <div className="relative flex-1 sm:max-w-md w-full">
-              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Rechercher par numéro de facture ou client..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full min-h-[42px] sm:min-h-[36px] bg-slate-800 text-white pl-9 pr-3 py-1.5 rounded-lg border border-slate-700 text-xs focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-              />
-            </div>
-          </div>
+          )}
 
       {/* Sales Table */}
       <div
@@ -415,12 +777,22 @@ export const SaleManager: React.FC = () => {
         className="scroll-mt-4 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-sm"
       >
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs min-w-[780px]">
+          <table className="w-full text-left text-xs min-w-[880px]">
           <thead className="bg-slate-950 border-b border-slate-800 uppercase text-[10px] font-bold text-slate-400">
             <tr>
+              <th className="p-3 w-10 text-center">
+                <input
+                  type="checkbox"
+                  checked={allCurrentPageSelected}
+                  onChange={toggleSelectAllCurrentPage}
+                  aria-label="Sélectionner la page courante"
+                  className="rounded border-slate-700 bg-slate-800 text-emerald-600 focus:ring-emerald-500 w-4 h-4 cursor-pointer"
+                />
+              </th>
               <th className="p-3">Facture / Devis N°</th>
               <th className="p-3">Client</th>
               <th className="p-3">Magasin</th>
+              <th className="p-3">Vendeur</th>
               <th className="p-3">Date</th>
               <th className="p-3 text-right">Montant Total</th>
               <th className="p-3 text-center">Statut</th>
@@ -431,7 +803,7 @@ export const SaleManager: React.FC = () => {
           <tbody className="divide-y divide-slate-800">
             {salesPagination.totalItems === 0 ? (
               <tr>
-                <td colSpan={8} className="p-8 text-center text-slate-500">
+                <td colSpan={10} className="p-8 text-center text-slate-500">
                   Aucune vente ou devis trouvé.
                 </td>
               </tr>
@@ -439,9 +811,26 @@ export const SaleManager: React.FC = () => {
               salesPagination.paginatedItems.map((s) => {
                 const customer = state.contacts.find((c) => c.id === s.customerId);
                 const location = state.locations.find((l) => l.id === s.locationId);
+                const seller = state.users.find((u) => u.id === s.userId);
+                const isChecked = selectedSaleIds.includes(s.id);
 
                 return (
-                  <tr key={s.id} className="hover:bg-slate-800/50 transition-colors">
+                  <tr
+                    key={s.id}
+                    className={`transition-colors ${
+                      isChecked ? 'bg-emerald-950/20 hover:bg-emerald-950/30' : 'hover:bg-slate-800/50'
+                    }`}
+                  >
+                    <td className="p-3 text-center">
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => toggleSelectSale(s.id)}
+                        aria-label={`Sélectionner ${s.invoiceNo}`}
+                        className="rounded border-slate-700 bg-slate-800 text-emerald-600 focus:ring-emerald-500 w-4 h-4 cursor-pointer"
+                      />
+                    </td>
+
                     <td className="p-3 font-bold text-slate-100 font-mono">
                       {s.invoiceNo}
                     </td>
@@ -454,11 +843,15 @@ export const SaleManager: React.FC = () => {
                       {location ? location.name : 'Siège'}
                     </td>
 
+                    <td className="p-3 text-slate-300">
+                      {seller ? seller.name : '-'}
+                    </td>
+
                     <td className="p-3 text-slate-300 font-medium">
                       {s.saleDate}
                     </td>
 
-                    <td className="p-3 text-right font-extrabold text-emerald-400">
+                    <td className="p-3 text-right font-extrabold text-emerald-400 tabular-nums">
                       {s.totalAmount.toLocaleString('fr-FR')} {currentBusiness.currencySymbol}
                     </td>
 
@@ -489,7 +882,7 @@ export const SaleManager: React.FC = () => {
                     </td>
 
                     <td className="p-3 text-right space-x-1 whitespace-nowrap">
-                      {s.status === 'quotation' && (
+                      {s.status === 'quotation' && canManageSales && (
                         <button
                           onClick={() => updateSaleStatus(s.id, 'final', 'paid')}
                           className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[11px] font-bold shadow-sm"
@@ -505,22 +898,26 @@ export const SaleManager: React.FC = () => {
                       >
                         <Printer className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        onClick={() => handleOpenEdit(s)}
-                        className="px-2.5 py-1 bg-slate-800 hover:bg-blue-900/60 text-slate-200 hover:text-blue-300 rounded-lg border border-slate-700 text-xs font-semibold inline-flex items-center space-x-1 transition-colors"
-                        title={s.status === 'quotation' ? "Modifier le Devis & Articles" : "Modifier la Vente & Articles"}
-                      >
-                        <Edit2 className="w-3.5 h-3.5 text-blue-400" />
-                        <span>Modifier</span>
-                      </button>
-                      <button
-                        onClick={() => setDeletingSale(s)}
-                        className="px-2 py-1 bg-slate-800 hover:bg-rose-950/80 text-rose-400 hover:text-rose-300 rounded-lg border border-slate-700 hover:border-rose-800 text-xs font-semibold inline-flex items-center space-x-1 transition-colors"
-                        title={s.status === 'quotation' ? "Supprimer le Devis" : "Supprimer la Vente"}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Supprimer</span>
-                      </button>
+                      {canManageSales && (
+                        <button
+                          onClick={() => handleOpenEdit(s)}
+                          className="px-2.5 py-1 bg-slate-800 hover:bg-blue-900/60 text-slate-200 hover:text-blue-300 rounded-lg border border-slate-700 text-xs font-semibold inline-flex items-center space-x-1 transition-colors"
+                          title={s.status === 'quotation' ? "Modifier le Devis & Articles" : "Modifier la Vente & Articles"}
+                        >
+                          <Edit2 className="w-3.5 h-3.5 text-blue-400" />
+                          <span>Modifier</span>
+                        </button>
+                      )}
+                      {canDeleteSales && (
+                        <button
+                          onClick={() => setDeletingSale(s)}
+                          className="px-2 py-1 bg-slate-800 hover:bg-rose-950/80 text-rose-400 hover:text-rose-300 rounded-lg border border-slate-700 hover:border-rose-800 text-xs font-semibold inline-flex items-center space-x-1 transition-colors"
+                          title={s.status === 'quotation' ? "Supprimer le Devis" : "Supprimer la Vente"}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Supprimer</span>
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );
@@ -548,6 +945,35 @@ export const SaleManager: React.FC = () => {
       </div>
     </>
   )}
+
+      <SaleExportModal
+        isOpen={showExportModal}
+        onClose={() => setShowExportModal(false)}
+        allowedLocationIds={allowedLocationIds}
+        initialStartDate={startDate}
+        initialEndDate={endDate}
+        initialStatusFilter={selectedStatus}
+        initialLocationId={locationFilter}
+        initialCustomerFilter={customerFilter}
+        initialSellerFilter={sellerFilter}
+        initialSearchQuery={searchQuery}
+        selectedSaleIds={selectedSaleIds}
+        onExportSuccess={(msg) => setFeedbackBanner({ type: 'success', text: msg })}
+      />
+
+      {canImportSales && (
+        <SaleImportModal
+          isOpen={showImportModal}
+          onClose={() => setShowImportModal(false)}
+          allowedLocationIds={allowedLocationIds}
+          onImportSuccess={(summary) =>
+            setFeedbackBanner({
+              type: 'success',
+              text: `Import réussi : ${summary.created} document(s) importé(s) (${summary.salesCount} vente(s), ${summary.quotationsCount} devis, ${summary.stockMovementsCreated} mouvement(s) de stock VENTE).`,
+            })
+          }
+        />
+      )}
 
       {/* EDIT MODAL - FULL ARTICLE & HEADER EDITOR */}
       {editingSale && (

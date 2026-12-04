@@ -266,7 +266,14 @@ export interface Expense {
   attachmentUrl?: string;
 }
 
-export type AdjustmentType = 'loss' | 'damage' | 'expired' | 'theft' | 'correction_add' | 'correction_sub';
+export type AdjustmentType =
+  | 'loss'
+  | 'damage'
+  | 'expired'
+  | 'theft'
+  | 'correction_add'
+  | 'correction_sub'
+  | 'sale';
 
 export interface StockAdjustment {
   id: string;
@@ -279,6 +286,8 @@ export interface StockAdjustment {
   variationId?: string;
   quantity: number; // positive number adjusted
   reason: string;
+  userId?: string;
+  externalReference?: string;
 }
 
 export type TransferStatus = 'completed' | 'pending' | 'cancelled' | 'in_transit';

@@ -246,22 +246,36 @@ export const StockMovementView: React.FC = () => {
     });
 
   // 3. Adjustments (Entrées & Sorties)
+  const finalInvoiceSet = new Set(
+    state.sales
+      .filter((s) => s.businessId === currentBusiness.id && s.status === 'final')
+      .map((s) => s.invoiceNo)
+  );
   businessAdjustments.forEach((adj) => {
+    if (
+      adj.type === 'sale' &&
+      ((adj.externalReference && finalInvoiceSet.has(adj.externalReference)) ||
+        finalInvoiceSet.has(adj.referenceNo))
+    ) {
+      // Déjà représenté dans la section Ventes ci-dessus pour éviter les doublons dans le journal
+      return;
+    }
     const loc = businessLocations.find((l) => l.id === adj.locationId);
     const prod = businessProducts.find((p) => p.id === adj.productId);
+    const adjUser = adj.userId ? state.users.find((u) => u.id === adj.userId) : undefined;
     const isAdd = adj.type === 'correction_add';
     unifiedMovements.push({
       id: `mv-adj-${adj.id}`,
       date: adj.date,
-      type: isAdd ? 'adj_add' : 'adj_sub',
+      type: isAdd ? 'adj_add' : adj.type === 'sale' ? 'sale_out' : 'adj_sub',
       category: isAdd ? 'in' : 'out',
       productName: prod ? prod.name : 'Produit inconnu',
       sku: prod ? prod.sku : '-',
       quantity: adj.quantity,
       locationName: loc ? loc.name : 'Emplacement inconnu',
-      reference: adj.referenceNo,
-      userOrContact: 'Ajustement Inventaire',
-      notes: `${adj.type.toUpperCase()}: ${adj.reason}`,
+      reference: adj.externalReference || adj.referenceNo,
+      userOrContact: adjUser ? adjUser.name : adj.type === 'sale' ? 'Vente importée' : 'Ajustement Inventaire',
+      notes: `${adj.type === 'sale' ? 'VENTE' : adj.type.toUpperCase()}: ${adj.reason}`,
     });
   });
 
@@ -996,8 +1010,14 @@ export const StockMovementView: React.FC = () => {
                         </td>
 
                         <td className="p-3.5">
-                          <span className="px-2.5 py-1 bg-slate-800 border border-slate-700 text-amber-300 font-bold rounded-lg text-[10px] uppercase">
-                            {adj.type}
+                          <span
+                            className={`px-2.5 py-1 border font-bold rounded-lg text-[10px] uppercase ${
+                              adj.type === 'sale'
+                                ? 'bg-emerald-950/80 border-emerald-700 text-emerald-300'
+                                : 'bg-slate-800 border-slate-700 text-amber-300'
+                            }`}
+                          >
+                            {adj.type === 'sale' ? 'VENTE' : adj.type}
                           </span>
                         </td>
 
@@ -1010,7 +1030,12 @@ export const StockMovementView: React.FC = () => {
                         </td>
 
                         <td className="p-3.5 text-slate-300 text-[11px]">
-                          {adj.reason || 'Aucun motif renseigné'}
+                          <div>{adj.reason || 'Aucun motif renseigné'}</div>
+                          {adj.externalReference && (
+                            <div className="text-[10px] text-slate-400 font-mono">
+                              Réf. ext: {adj.externalReference}
+                            </div>
+                          )}
                         </td>
 
                         <td className="p-3.5 text-right space-x-1 whitespace-nowrap">

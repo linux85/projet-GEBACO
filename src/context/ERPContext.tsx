@@ -209,6 +209,40 @@ interface ERPContextType {
     totalAmount: number;
   };
   recordSale: (sale: Omit<Sale, 'id'>) => void;
+  bulkImportSales: (
+    documents: {
+      invoiceNo: string;
+      status: Sale['status'];
+      saleDate: string;
+      locationId: string;
+      customerId: string;
+      userId: string;
+      paymentMethod: Sale['paymentMethod'];
+      paidAmount?: number;
+      notes?: string;
+      items: {
+        productId: string;
+        variationId?: string;
+        productName: string;
+        quantity: number;
+        unitPrice: number;
+        discountAmount: number;
+        taxRate?: number;
+      }[];
+    }[],
+    options: {
+      duplicateStrategy: 'skip' | 'create_unique';
+    }
+  ) => {
+    created: number;
+    skipped: number;
+    itemsImported: number;
+    salesCount: number;
+    quotationsCount: number;
+    stockMovementsCreated: number;
+    totalAmount: number;
+    errors: string[];
+  };
   updateSale: (sale: Sale) => void;
   deleteSale: (id: string) => void;
   updateSaleStatus: (saleId: string, status: Sale['status'], paymentStatus: Sale['paymentStatus']) => void;
@@ -2868,6 +2902,286 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
+  const bulkImportSales: ERPContextType['bulkImportSales'] = (documents, options) => {
+    const canImportSales =
+      isFirebaseAdmin ||
+      (hasPermission('manage_sales') &&
+        (hasPermission('adjust_stock') ||
+          hasPermission('manage_settings') ||
+          hasPermission('manage_businesses')));
+
+    if (!canImportSales) {
+      return {
+        created: 0,
+        skipped: documents.length,
+        itemsImported: 0,
+        salesCount: 0,
+        quotationsCount: 0,
+        stockMovementsCreated: 0,
+        totalAmount: 0,
+        errors: ['Droits insuffisants pour importer des ventes ou devis.'],
+      };
+    }
+
+    const snap = stateRef.current;
+    const bizId = snap.currentBusinessId || currentBusiness.id;
+    const allowedLocIds =
+      !isFirebaseAdmin &&
+      Array.isArray(currentUser?.locationIds) &&
+      currentUser.locationIds.length > 0 &&
+      !currentUser.locationIds.includes('all')
+        ? new Set(currentUser.locationIds)
+        : null;
+
+    const nextContacts = snap.contacts.map((c) => ({ ...c }));
+    const nextProducts = snap.products.map((p) => ({
+      ...p,
+      locationStock: { ...(p.locationStock || {}) },
+      variations: Array.isArray(p.variations)
+        ? p.variations.map((v) => ({
+            ...v,
+            locationStock: { ...(v.locationStock || {}) },
+          }))
+        : p.variations,
+    }));
+    const nextSales = [...snap.sales];
+    const nextAdjustments = [...snap.stockAdjustments];
+
+    let created = 0;
+    let skipped = 0;
+    let itemsImported = 0;
+    let salesCount = 0;
+    let quotationsCount = 0;
+    let stockMovementsCreated = 0;
+    let totalAmount = 0;
+    const errors: string[] = [];
+    const baseTs = Date.now();
+
+    const getStockForProduct = (prod: Product, locId: string, varId?: string): number => {
+      if (varId && Array.isArray(prod.variations)) {
+        const v = prod.variations.find((vr) => vr.id === varId);
+        if (v) return Number(v.locationStock?.[locId]) || 0;
+      }
+      if (prod.type === 'variable' && Array.isArray(prod.variations) && prod.variations.length > 0) {
+        const direct = prod.locationStock?.[locId];
+        if (typeof direct === 'number' && direct > 0) return direct;
+        return prod.variations.reduce((sum, vr) => sum + (Number(vr.locationStock?.[locId]) || 0), 0);
+      }
+      return Number(prod.locationStock?.[locId]) || 0;
+    };
+
+    const deductStockForProduct = (prod: Product, locId: string, qty: number, varId?: string) => {
+      if (varId && Array.isArray(prod.variations)) {
+        const v = prod.variations.find((vr) => vr.id === varId);
+        if (v) {
+          const curVar = Number(v.locationStock?.[locId]) || 0;
+          v.locationStock[locId] = Math.max(0, curVar - qty);
+          prod.locationStock[locId] = prod.variations.reduce(
+            (sum, vr) => sum + (Number(vr.locationStock?.[locId]) || 0),
+            0
+          );
+          return;
+        }
+      }
+      const cur = Number(prod.locationStock?.[locId]) || 0;
+      prod.locationStock[locId] = Math.max(0, cur - qty);
+    };
+
+    documents.forEach((doc, docIdx) => {
+      // Verify store existence and RBAC store boundary
+      const validLoc = snap.locations.find(
+        (l) => l.businessId === bizId && l.id === doc.locationId
+      );
+      if (!validLoc) {
+        errors.push(`${doc.invoiceNo} : magasin introuvable.`);
+        skipped++;
+        return;
+      }
+      if (allowedLocIds && !allowedLocIds.has(validLoc.id)) {
+        errors.push(`${doc.invoiceNo} : accès refusé au magasin ${validLoc.name}.`);
+        skipped++;
+        return;
+      }
+
+      let refNo = (doc.invoiceNo || '').trim() || `VTE-IMP-${baseTs}-${docIdx + 1}`;
+      const isExistingDup = nextSales.some(
+        (s) => s.businessId === bizId && s.invoiceNo.trim().toLowerCase() === refNo.toLowerCase()
+      );
+      if (isExistingDup) {
+        if (options.duplicateStrategy === 'skip') {
+          skipped++;
+          return;
+        }
+        refNo = `${refNo}-IMP-${Math.floor(100 + Math.random() * 900)}`;
+      }
+
+      // Resolve items & pre-check atomic stock availability for VENTE (status === 'final')
+      const resolvedItems: Sale['items'] = [];
+      const stockNeeded = new Map<string, { prod: Product; varId?: string; qty: number }>();
+
+      for (const item of doc.items) {
+        if (item.quantity <= 0) continue;
+        const prod = nextProducts.find((p) => p.businessId === bizId && p.id === item.productId);
+        if (!prod) {
+          errors.push(`${refNo} : produit introuvable (${item.productName}).`);
+          skipped++;
+          return;
+        }
+
+        const unitPrice = Math.max(0, item.unitPrice);
+        const lineDiscount = Math.max(0, item.discountAmount || 0);
+        const lineSubtotal = Math.max(0, item.quantity * unitPrice - lineDiscount);
+        const taxRate = item.taxRate ?? prod.taxRate ?? 0;
+        const lineTax =
+          taxRate > 0 && lineSubtotal > 0
+            ? Math.round(lineSubtotal - lineSubtotal / (1 + taxRate / 100))
+            : 0;
+
+        resolvedItems.push({
+          productId: prod.id,
+          variationId: item.variationId,
+          productName: item.productName || prod.name,
+          unitPrice,
+          quantity: item.quantity,
+          taxAmount: lineTax,
+          discountAmount: lineDiscount,
+          subtotal: lineSubtotal,
+        });
+
+        if (doc.status === 'final') {
+          const key = `${prod.id}::${item.variationId || ''}`;
+          const prev = stockNeeded.get(key);
+          stockNeeded.set(key, {
+            prod,
+            varId: item.variationId,
+            qty: (prev?.qty || 0) + item.quantity,
+          });
+        }
+      }
+
+      if (resolvedItems.length === 0) {
+        errors.push(`${refNo} : aucune ligne valide.`);
+        skipped++;
+        return;
+      }
+
+      // Atomic stock availability verification before deducting anything
+      if (doc.status === 'final') {
+        for (const entry of stockNeeded.values()) {
+          const avail = getStockForProduct(entry.prod, validLoc.id, entry.varId);
+          if (avail < entry.qty) {
+            errors.push(
+              `${refNo} : stock insuffisant pour "${entry.prod.name}" dans ${validLoc.name} (disponible: ${avail}, demandé: ${entry.qty}).`
+            );
+            skipped++;
+            return;
+          }
+        }
+      }
+
+      const discountAmount = resolvedItems.reduce((acc, it) => acc + (it.discountAmount || 0), 0);
+      const taxAmount = resolvedItems.reduce((acc, it) => acc + (it.taxAmount || 0), 0);
+      const grandTotal = resolvedItems.reduce((acc, it) => acc + it.subtotal, 0);
+
+      let paidAmount = 0;
+      let dueAmount = grandTotal;
+      let paymentStatus: Sale['paymentStatus'] = 'due';
+
+      if (doc.status === 'final') {
+        paidAmount =
+          doc.paidAmount !== undefined
+            ? Math.min(grandTotal, Math.max(0, doc.paidAmount))
+            : grandTotal;
+        dueAmount = Math.max(0, grandTotal - paidAmount);
+        paymentStatus = dueAmount <= 0 ? 'paid' : paidAmount > 0 ? 'partial' : 'due';
+      }
+
+      const customer =
+        nextContacts.find((c) => c.businessId === bizId && c.id === doc.customerId) ||
+        nextContacts.find((c) => c.businessId === bizId && c.isDefaultWalkIn);
+      const customerId = customer?.id || doc.customerId || 'cnt-walkin';
+
+      const newSale: Sale = {
+        id: `sal-${baseTs}-${docIdx}-${Math.floor(Math.random() * 1000)}`,
+        businessId: bizId,
+        locationId: validLoc.id,
+        customerId,
+        userId: doc.userId || currentUser.id,
+        invoiceNo: refNo,
+        saleDate: doc.saleDate,
+        status: doc.status,
+        paymentStatus,
+        paymentMethod: doc.paymentMethod || 'cash',
+        items: resolvedItems,
+        discountAmount,
+        taxAmount,
+        totalAmount: grandTotal,
+        paidAmount,
+        dueAmount,
+        notes: doc.notes || (doc.status === 'quotation' ? 'Devis importé' : 'Vente importée'),
+      };
+
+      // Execute stock deduction & mouvement_stock ONLY for VENTE (status === 'final')
+      if (newSale.status === 'final') {
+        resolvedItems.forEach((it, itemIdx) => {
+          const prod = nextProducts.find((p) => p.id === it.productId);
+          if (prod) {
+            deductStockForProduct(prod, validLoc.id, it.quantity, it.variationId);
+            const movement: StockAdjustment = {
+              id: `adj-sal-${baseTs}-${docIdx}-${itemIdx}-${Math.floor(Math.random() * 1000)}`,
+              businessId: bizId,
+              locationId: validLoc.id,
+              referenceNo: `MVT-VTE-${refNo}-${itemIdx + 1}`,
+              date: newSale.saleDate,
+              type: 'sale',
+              productId: prod.id,
+              variationId: it.variationId,
+              quantity: it.quantity,
+              reason: `VENTE - Import (${refNo})`,
+              userId: newSale.userId,
+              externalReference: refNo,
+            };
+            nextAdjustments.unshift(movement);
+            stockMovementsCreated++;
+          }
+        });
+
+        if (customer && dueAmount > 0) {
+          customer.currentBalance = (customer.currentBalance || 0) + dueAmount;
+        }
+        salesCount++;
+      } else {
+        quotationsCount++;
+      }
+
+      nextSales.unshift(newSale);
+      created++;
+      itemsImported += resolvedItems.length;
+      totalAmount += grandTotal;
+    });
+
+    if (created > 0) {
+      setState((prev) => ({
+        ...prev,
+        contacts: nextContacts,
+        products: nextProducts,
+        sales: nextSales,
+        stockAdjustments: nextAdjustments,
+      }));
+    }
+
+    return {
+      created,
+      skipped,
+      itemsImported,
+      salesCount,
+      quotationsCount,
+      stockMovementsCreated,
+      totalAmount,
+      errors,
+    };
+  };
+
   const updateSale = (updatedSale: Sale) => {
     if (!hasPermission('manage_sales')) return;
     setState((prev) => {
@@ -3133,7 +3447,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             newAdj.type === 'damage' ||
             newAdj.type === 'expired' ||
             newAdj.type === 'theft' ||
-            newAdj.type === 'correction_sub'
+            newAdj.type === 'correction_sub' ||
+            newAdj.type === 'sale'
           ) {
             delta = -newAdj.quantity;
           } else {
@@ -3170,7 +3485,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         oldAdj.type === 'damage' ||
         oldAdj.type === 'expired' ||
         oldAdj.type === 'theft' ||
-        oldAdj.type === 'correction_sub';
+        oldAdj.type === 'correction_sub' ||
+        oldAdj.type === 'sale';
       const oldDelta = isOldDeduction ? -oldAdj.quantity : oldAdj.quantity;
 
       const isNewDeduction =
@@ -3178,7 +3494,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updatedAdj.type === 'damage' ||
         updatedAdj.type === 'expired' ||
         updatedAdj.type === 'theft' ||
-        updatedAdj.type === 'correction_sub';
+        updatedAdj.type === 'correction_sub' ||
+        updatedAdj.type === 'sale';
       const newDelta = isNewDeduction ? -updatedAdj.quantity : updatedAdj.quantity;
 
       const updatedProducts = prev.products.map((p) => {
@@ -3216,7 +3533,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         adj.type === 'damage' ||
         adj.type === 'expired' ||
         adj.type === 'theft' ||
-        adj.type === 'correction_sub';
+        adj.type === 'correction_sub' ||
+        adj.type === 'sale';
       const delta = isDeduction ? -adj.quantity : adj.quantity;
 
       const updatedProducts = prev.products.map((p) => {
@@ -3787,6 +4105,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deletePurchase,
         bulkImportPurchases,
         recordSale,
+        bulkImportSales,
         updateSale,
         deleteSale,
         updateSaleStatus,

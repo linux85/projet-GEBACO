@@ -450,18 +450,21 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'businessId', 'locationId', 'referenceNo', 'productId', 'quantity']) &&
         data.keys().hasOnly([
           'id', 'businessId', 'locationId', 'referenceNo', 'date',
-          'type', 'productId', 'variationId', 'quantity', 'reason'
+          'type', 'productId', 'variationId', 'quantity', 'reason',
+          'userId', 'externalReference'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.businessId) &&
         isValidId(data.locationId) &&
         isNonEmptyStr(data.referenceNo, 128) &&
         isOptStr(data, 'date', 64) &&
-        (!('type' in data) || data.type == null || data.type in ['loss', 'damage', 'expired', 'theft', 'correction_add', 'correction_sub']) &&
+        (!('type' in data) || data.type == null || data.type in ['loss', 'damage', 'expired', 'theft', 'correction_add', 'correction_sub', 'sale']) &&
         isValidId(data.productId) &&
         isOptIdOrEmpty(data, 'variationId') &&
         isNonNegNum(data.quantity) &&
-        isOptStr(data, 'reason', 1000);
+        isOptStr(data, 'reason', 1000) &&
+        isOptIdOrEmpty(data, 'userId') &&
+        isOptStr(data, 'externalReference', 128);
     }
 
     function isValidStockTransfer(data) {

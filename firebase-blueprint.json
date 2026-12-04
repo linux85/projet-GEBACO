@@ -288,7 +288,7 @@
     },
     "StockAdjustment": {
       "title": "StockAdjustment",
-      "description": "Ajustements manuels de stock (pertes, casse, périmé, corrections)",
+      "description": "Mouvements et ajustements de stock (pertes, casse, périmé, corrections, ventes)",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -296,11 +296,13 @@
         "locationId": { "type": "string" },
         "referenceNo": { "type": "string" },
         "date": { "type": "string" },
-        "type": { "type": "string", "enum": ["loss", "damage", "expired", "theft", "correction_add", "correction_sub"] },
+        "type": { "type": "string", "enum": ["loss", "damage", "expired", "theft", "correction_add", "correction_sub", "sale"] },
         "productId": { "type": "string" },
         "variationId": { "type": "string" },
         "quantity": { "type": "number" },
-        "reason": { "type": "string" }
+        "reason": { "type": "string" },
+        "userId": { "type": "string" },
+        "externalReference": { "type": "string" }
       },
       "required": ["id", "businessId", "locationId", "referenceNo", "productId", "quantity"]
     },
