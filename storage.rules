@@ -17,7 +17,12 @@ service firebase.storage {
     function isRootAdmin() {
       return isSignedIn() && (
         request.auth.uid == 'wepPnaRsYuW3kHDuNBTQdjMZLNj1' ||
-        (isEmailVerified() && request.auth.token.email == 'jnoufe@gmail.com')
+        (
+          isEmailVerified() &&
+          'email' in request.auth.token &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() == 'jnoufe@gmail.com'
+        )
       );
     }
 
@@ -46,13 +51,12 @@ service firebase.storage {
     match /businesses/{businessId}/{folder}/{fileName} {
       allow read: if (isRootAdmin() || isEmailVerified()) && isValidSegment(businessId) && isValidFolder(folder) && isValidSegment(fileName);
       allow create, update: if (isRootAdmin() || isEmailVerified()) && isValidSegment(businessId) && isValidFolder(folder) && isValidSegment(fileName) && isAllowedUpload();
-      allow delete: if isRootAdmin() || (isEmailVerified() && isValidSegment(businessId) && isValidFolder(folder) && isValidSegment(fileName));
+      allow delete: if isRootAdmin() && isValidSegment(businessId) && isValidFolder(folder) && isValidSegment(fileName);
     }
 
     // Legacy folder paths strictly restricted to verified root admin during migration
     match /{folder}/{fileName} {
-      allow read: if isEmailVerified() && isValidFolder(folder) && isValidSegment(fileName);
-      allow create, update, delete: if isRootAdmin() && isValidFolder(folder) && isValidSegment(fileName);
+      allow read, create, update, delete: if isRootAdmin() && isValidFolder(folder) && isValidSegment(fileName);
     }
   }
 }

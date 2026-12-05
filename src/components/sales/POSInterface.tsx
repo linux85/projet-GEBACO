@@ -288,8 +288,8 @@ export const POSInterface: React.FC = () => {
 
     const saleRecord = {
       businessId: currentBusiness.id,
-      locationId: activeLocationId || state.locations[0].id,
-      customerId: selectedCustomerId || walkInCustomer.id,
+      locationId: activeLocationId || state.locations[0]?.id || 'loc-1',
+      customerId: selectedCustomerId || walkInCustomer?.id || 'cnt-walkin',
       userId: currentUser.id,
       invoiceNo,
       saleDate: new Date().toISOString().split('T')[0],

@@ -67,13 +67,34 @@ export interface QueuedEntityDeletion {
   id: string;
 }
 
+let inMemorySyncMeta: ERPSyncMetadata | null = null;
+
+function persistSyncMetadata(meta: ERPSyncMetadata): void {
+  inMemorySyncMeta = { ...meta };
+  const serialized = JSON.stringify(meta);
+  try {
+    localStorage.setItem(SYNC_META_KEY, serialized);
+  } catch {
+    // Free large serialized state snapshot from localStorage (full copy is already in IndexedDB)
+    // so sync metadata is never lost under 5MB quota pressure.
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.setItem(IDB_OVERFLOW_KEY, '1');
+      localStorage.setItem(SYNC_META_KEY, serialized);
+    } catch {
+      // inMemorySyncMeta still preserves authoritative metadata for this session
+    }
+  }
+}
+
 export function getSyncMetadata(): ERPSyncMetadata {
+  let storedMeta: ERPSyncMetadata | null = null;
   try {
     const raw = localStorage.getItem(SYNC_META_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
-        return {
+        storedMeta = {
           hasPendingCloudSync: Boolean(parsed.hasPendingCloudSync),
           lastLocalMutationAt:
             typeof parsed.lastLocalMutationAt === 'string' ? parsed.lastLocalMutationAt : undefined,
@@ -85,50 +106,54 @@ export function getSyncMetadata(): ERPSyncMetadata {
   } catch {
     // Ignore localStorage parse failures
   }
-  return { hasPendingCloudSync: false };
+
+  if (inMemorySyncMeta && storedMeta) {
+    const memMutationMs = inMemorySyncMeta.lastLocalMutationAt
+      ? Date.parse(inMemorySyncMeta.lastLocalMutationAt)
+      : 0;
+    const storedMutationMs = storedMeta.lastLocalMutationAt
+      ? Date.parse(storedMeta.lastLocalMutationAt)
+      : 0;
+    if (memMutationMs > storedMutationMs) {
+      return { ...inMemorySyncMeta };
+    }
+    if (inMemorySyncMeta.hasPendingCloudSync && !storedMeta.hasPendingCloudSync && memMutationMs === storedMutationMs) {
+      return { ...inMemorySyncMeta };
+    }
+    return storedMeta;
+  }
+
+  return storedMeta || inMemorySyncMeta || { hasPendingCloudSync: false };
 }
 
 export function markLocalDataModified(timestamp: string = new Date().toISOString()): void {
-  try {
-    const current = getSyncMetadata();
-    localStorage.setItem(
-      SYNC_META_KEY,
-      JSON.stringify({
-        ...current,
-        hasPendingCloudSync: true,
-        lastLocalMutationAt: timestamp,
-      })
-    );
-  } catch {
-    // Ignore localStorage quota errors
-  }
+  const current = getSyncMetadata();
+  persistSyncMetadata({
+    ...current,
+    hasPendingCloudSync: true,
+    lastLocalMutationAt: timestamp,
+  });
 }
 
 export function markCloudSyncCompleted(cloudUpdatedAt?: string, syncedMutationAt?: string): void {
-  try {
-    const current = getSyncMetadata();
-    let keepPending = false;
-    if (syncedMutationAt && current.lastLocalMutationAt) {
-      const latestLocalMs = Date.parse(current.lastLocalMutationAt);
-      const syncedMs = Date.parse(syncedMutationAt);
-      if (Number.isFinite(latestLocalMs) && Number.isFinite(syncedMs) && latestLocalMs > syncedMs) {
-        keepPending = true;
-      }
+  const current = getSyncMetadata();
+  let keepPending = false;
+  if (syncedMutationAt && current.lastLocalMutationAt) {
+    const latestLocalMs = Date.parse(current.lastLocalMutationAt);
+    const syncedMs = Date.parse(syncedMutationAt);
+    if (Number.isFinite(latestLocalMs) && Number.isFinite(syncedMs) && latestLocalMs > syncedMs) {
+      keepPending = true;
     }
-    localStorage.setItem(
-      SYNC_META_KEY,
-      JSON.stringify({
-        ...current,
-        hasPendingCloudSync: keepPending,
-        lastCloudSyncedAt: cloudUpdatedAt || new Date().toISOString(),
-      })
-    );
-  } catch {
-    // Ignore localStorage quota errors
   }
+  persistSyncMetadata({
+    ...current,
+    hasPendingCloudSync: keepPending,
+    lastCloudSyncedAt: cloudUpdatedAt || new Date().toISOString(),
+  });
 }
 
 export function clearSyncMetadata(): void {
+  inMemorySyncMeta = { hasPendingCloudSync: false };
   try {
     localStorage.removeItem(SYNC_META_KEY);
   } catch {

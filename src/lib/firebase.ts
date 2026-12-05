@@ -145,8 +145,8 @@ testConnection().catch(() => {});
 const CLOUD_MASTER_DOC_ID = 'master_erp_state';
 const CLOUD_STATE_COLLECTION = 'erp_state';
 const USER_ACCESS_COLLECTION = 'user_access';
-const INLINE_PAYLOAD_MAX_CHARS = 750000;
-const CHUNK_SIZE_CHARS = 700000;
+const INLINE_PAYLOAD_MAX_BYTES = 750000;
+const CHUNK_SIZE_BYTES = 600000;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ALLOWED_UPLOAD_MIME_TYPES = new Set([
   'image/jpeg',
@@ -322,6 +322,65 @@ export async function syncUserAccessDirectory(
   }
 }
 
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function getUtf8ByteLength(str: string): number {
+  if (utf8Encoder) {
+    return utf8Encoder.encode(str).length;
+  }
+  return str.length * 3;
+}
+
+function splitStringByUtf8Bytes(str: string, maxBytes: number): string[] {
+  if (!str) return [];
+  if (getUtf8ByteLength(str) <= maxBytes) return [str];
+
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < str.length) {
+    // Conservative lower-bound character step (worst-case 4 UTF-8 bytes per UTF-16 char)
+    let end = Math.min(str.length, start + Math.max(1, Math.floor(maxBytes / 3)));
+    // Grow in steps while still safely below maxBytes
+    while (end < str.length && getUtf8ByteLength(str.slice(start, end)) <= maxBytes) {
+      const nextStep = Math.min(str.length, end + 50000);
+      if (getUtf8ByteLength(str.slice(start, nextStep)) <= maxBytes) {
+        end = nextStep;
+      } else {
+        break;
+      }
+    }
+    // Binary search exact boundary between end and Math.min(str.length, end + 50000)
+    let lo = end;
+    let hi = Math.min(str.length, end + 50000);
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (getUtf8ByteLength(str.slice(start, mid)) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    end = lo;
+    // Shrink if even the initial estimate exceeded maxBytes (e.g. pure 4-byte emoji payload)
+    while (end > start + 1 && getUtf8ByteLength(str.slice(start, end)) > maxBytes) {
+      end = Math.max(start + 1, Math.floor((start + end) / 2));
+    }
+    // Avoid splitting a UTF-16 surrogate pair
+    if (end < str.length && end > start) {
+      const code = str.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        end -= 1;
+      }
+    }
+    if (end <= start) {
+      end = start + 1;
+    }
+    chunks.push(str.slice(start, end));
+    start = end;
+  }
+  return chunks;
+}
+
 async function writeERPStatePayloadDoc(
   targetDocId: string,
   businessId: string,
@@ -330,7 +389,7 @@ async function writeERPStatePayloadDoc(
 ): Promise<void> {
   const headerRef = doc(db, CLOUD_STATE_COLLECTION, targetDocId);
 
-  if (payloadStr.length <= INLINE_PAYLOAD_MAX_CHARS) {
+  if (getUtf8ByteLength(payloadStr) <= INLINE_PAYLOAD_MAX_BYTES) {
     await setDoc(
       headerRef,
       {
@@ -345,14 +404,11 @@ async function writeERPStatePayloadDoc(
     return;
   }
 
-  // Split large payloads (e.g., 10,000+ products) into subcollection chunks
-  const chunks: string[] = [];
-  for (let offset = 0; offset < payloadStr.length; offset += CHUNK_SIZE_CHARS) {
-    chunks.push(payloadStr.slice(offset, offset + CHUNK_SIZE_CHARS));
-  }
+  // Split large payloads (e.g., 10,000+ products) into UTF-8 byte-bounded subcollection chunks
+  const chunks = splitStringByUtf8Bytes(payloadStr, CHUNK_SIZE_BYTES);
 
-  // Write chunks in small batches (5 chunks ~3.5MB max per batch, well within Firestore 10MB batch cap)
-  const chunkBatchSize = 5;
+  // Write chunks in small batches (4 chunks ~2.4MB max per batch, well within Firestore 10MB batch cap)
+  const chunkBatchSize = 4;
   for (let i = 0; i < chunks.length; i += chunkBatchSize) {
     const batch = writeBatch(db);
     for (let j = i; j < Math.min(i + chunkBatchSize, chunks.length); j++) {
@@ -606,12 +662,18 @@ async function saveERPStateToCloudInternal(
  * - Root admin persists `master_erp_state` (inline or chunked), mirrors active tenant `erp_state/{businessId}`, and updates `user_access`.
  * - Non-root verified users persist ONLY their isolated tenant document `erp_state/{businessId}`.
  */
+let cloudStateWriteQueue: Promise<any> = Promise.resolve();
+
 export async function saveERPStateToCloud(
   state: ERPState | ERPSharedData,
   explicitUpdatedAt?: string,
   options?: { businessId?: string }
 ): Promise<boolean> {
-  const res = await saveERPStateToCloudInternal(state, explicitUpdatedAt, options);
+  const queuedTask = cloudStateWriteQueue.then(() =>
+    saveERPStateToCloudInternal(state, explicitUpdatedAt, options)
+  );
+  cloudStateWriteQueue = queuedTask.catch(() => ({ ok: false }));
+  const res = await queuedTask;
   return res.ok;
 }
 

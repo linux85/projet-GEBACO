@@ -309,6 +309,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   stateRef.current = state;
   const lastSavedSharedJsonRef = useRef<string>(JSON.stringify(extractSharedERPData(state)));
   const pendingCloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryCloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryCloudSaveAttemptsRef = useRef<number>(0);
+  const isCloudSaveInFlightRef = useRef<boolean>(false);
+  const localMutationSeqRef = useRef<number>(0);
+  const syncedMutationSeqRef = useRef<number>(0);
+  const lastOwnWriteUpdatedAtRef = useRef<string | null>(null);
   const pendingLogoutFlushRef = useRef<Promise<void> | null>(null);
   const cloudSnapshotUnsubRef = useRef<(() => void) | null>(null);
   const isInitialCloudLoadDone = useRef(false);
@@ -316,6 +322,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const suppressMutationTrackingRef = useRef(false);
   const hasUserMutatedRef = useRef(false);
   const idbHydrationPromiseRef = useRef<Promise<void> | null>(null);
+
+  const hasUnsyncedLocalMutations = (): boolean =>
+    localMutationSeqRef.current > syncedMutationSeqRef.current ||
+    isCloudSaveInFlightRef.current ||
+    pendingCloudSaveTimerRef.current !== null ||
+    getSyncMetadata().hasPendingCloudSync;
 
   const clearLogoutReason = () => setLogoutReason(null);
 
@@ -538,8 +550,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         cloudData: ReturnType<typeof extractSharedERPData>,
         accessProfile: CloudUserAccessProfile | null
       ) => {
+        if (localMutationSeqRef.current > syncedMutationSeqRef.current || isCloudSaveInFlightRef.current) {
+          return;
+        }
         isSyncingFromCloud.current = true;
         setState((prev) => {
+          if (localMutationSeqRef.current > syncedMutationSeqRef.current || isCloudSaveInFlightRef.current) {
+            return prev;
+          }
           const prevActiveUser = prev.users.find((u) => u && u.id === prev.currentUserId);
           const cloudUsers = Array.isArray(cloudData.users) ? [...cloudData.users] : [];
           const activeFbUid = (!isRootAccount && (accessProfile?.uid || auth.currentUser?.uid)) || undefined;
@@ -664,20 +682,33 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ? Date.parse(syncMeta.lastLocalMutationAt)
             : 0;
           const cloudUpdatedMs = cloudResult.updatedAt ? Date.parse(cloudResult.updatedAt) : 0;
+          const hasInSessionMutations =
+            localMutationSeqRef.current > syncedMutationSeqRef.current;
           const localIsNewer =
-            syncMeta.hasPendingCloudSync &&
-            localMutationMs > 0 &&
-            (!cloudUpdatedMs || localMutationMs > cloudUpdatedMs);
+            hasInSessionMutations ||
+            (syncMeta.hasPendingCloudSync &&
+              localMutationMs > 0 &&
+              (!cloudUpdatedMs || localMutationMs > cloudUpdatedMs));
 
           if (localIsNewer) {
+            const targetSeq = localMutationSeqRef.current;
             const nowIso = new Date().toISOString();
             const syncedMutationAt = syncMeta.lastLocalMutationAt || nowIso;
-            const saved = await saveERPStateToCloud(stateRef.current, nowIso, {
-              businessId: resolvedBizId,
-            });
+            isCloudSaveInFlightRef.current = true;
+            lastOwnWriteUpdatedAtRef.current = nowIso;
+            let saved = false;
+            try {
+              saved = await saveERPStateToCloud(stateRef.current, nowIso, {
+                businessId: resolvedBizId,
+              });
+            } finally {
+              isCloudSaveInFlightRef.current = false;
+            }
             if (!cancelled) {
               if (saved) {
+                syncedMutationSeqRef.current = Math.max(syncedMutationSeqRef.current, targetSeq);
                 markCloudSyncCompleted(nowIso, syncedMutationAt);
+                retryCloudSaveAttemptsRef.current = 0;
                 setLastCloudSyncTime(new Date());
                 setCloudSyncStatus('synced');
               } else {
@@ -702,14 +733,24 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   activeAccessProfile.permissions.includes('manage_businesses'))
             );
           if (canBootstrapCloud) {
+            const targetSeq = localMutationSeqRef.current;
             const nowIso = new Date().toISOString();
             const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
-            const saved = await saveERPStateToCloud(stateRef.current, nowIso, {
-              businessId: resolvedBizId,
-            });
+            isCloudSaveInFlightRef.current = true;
+            lastOwnWriteUpdatedAtRef.current = nowIso;
+            let saved = false;
+            try {
+              saved = await saveERPStateToCloud(stateRef.current, nowIso, {
+                businessId: resolvedBizId,
+              });
+            } finally {
+              isCloudSaveInFlightRef.current = false;
+            }
             if (!cancelled) {
               if (saved) {
+                syncedMutationSeqRef.current = Math.max(syncedMutationSeqRef.current, targetSeq);
                 markCloudSyncCompleted(nowIso, syncedMutationAt);
+                retryCloudSaveAttemptsRef.current = 0;
                 setLastCloudSyncTime(new Date());
                 setCloudSyncStatus('synced');
               } else {
@@ -727,7 +768,18 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.error('Error initializing cloud sync with Firestore:', err);
         if (!cancelled) setCloudSyncStatus('error');
       } finally {
-        if (!cancelled) isInitialCloudLoadDone.current = true;
+        if (!cancelled) {
+          isInitialCloudLoadDone.current = true;
+          if (
+            (localMutationSeqRef.current > syncedMutationSeqRef.current ||
+              getSyncMetadata().hasPendingCloudSync) &&
+            stateRef.current.isAuthenticated &&
+            auth.currentUser &&
+            navigator.onLine
+          ) {
+            scheduleCloudSaveRef.current(50);
+          }
+        }
       }
 
       if (cancelled || !auth.currentUser) return;
@@ -736,10 +788,17 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubscribeSnapshot = subscribeToERPStateCloud(
         (incomingData, incomingUpdatedAt) => {
           if (incomingData && incomingData.businesses && incomingData.businesses.length > 0) {
-            const syncMeta = getSyncMetadata();
-            if (pendingCloudSaveTimerRef.current !== null || syncMeta.hasPendingCloudSync) {
+            if (hasUnsyncedLocalMutations()) {
               return;
             }
+            if (
+              incomingUpdatedAt &&
+              lastOwnWriteUpdatedAtRef.current &&
+              incomingUpdatedAt === lastOwnWriteUpdatedAtRef.current
+            ) {
+              return;
+            }
+            const syncMeta = getSyncMetadata();
             const localMutationMs = syncMeta.lastLocalMutationAt
               ? Date.parse(syncMeta.lastLocalMutationAt)
               : 0;
@@ -776,7 +835,112 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [firebaseAuthUid]);
 
-  // Save to localStorage immediately and sync to Firebase Firestore (debounced)
+  const flushCloudSave = async (): Promise<boolean> => {
+    if (pendingCloudSaveTimerRef.current) {
+      clearTimeout(pendingCloudSaveTimerRef.current);
+      pendingCloudSaveTimerRef.current = null;
+    }
+    if (retryCloudSaveTimerRef.current) {
+      clearTimeout(retryCloudSaveTimerRef.current);
+      retryCloudSaveTimerRef.current = null;
+    }
+
+    const latestState = stateRef.current;
+    if (!latestState.isAuthenticated || !auth.currentUser) {
+      return false;
+    }
+    if (!navigator.onLine) {
+      setCloudSyncStatus('offline');
+      return false;
+    }
+
+    setCloudSyncStatus('syncing');
+    const targetSeq = localMutationSeqRef.current;
+    const nowIso = new Date().toISOString();
+    const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
+
+    isCloudSaveInFlightRef.current = true;
+    lastOwnWriteUpdatedAtRef.current = nowIso;
+    let success = false;
+    try {
+      success = await saveERPStateToCloud(latestState, nowIso, {
+        businessId: latestState.currentBusinessId,
+      });
+    } catch {
+      success = false;
+    } finally {
+      isCloudSaveInFlightRef.current = false;
+    }
+
+    if (success) {
+      syncedMutationSeqRef.current = Math.max(syncedMutationSeqRef.current, targetSeq);
+      markCloudSyncCompleted(nowIso, syncedMutationAt);
+      retryCloudSaveAttemptsRef.current = 0;
+
+      // If more local mutations arrived while this save was in flight, flush them promptly
+      if (
+        localMutationSeqRef.current > syncedMutationSeqRef.current ||
+        getSyncMetadata().hasPendingCloudSync
+      ) {
+        scheduleCloudSave(250);
+      } else {
+        setLastCloudSyncTime(new Date());
+        setCloudSyncStatus('synced');
+      }
+      return true;
+    }
+
+    setCloudSyncStatus('error');
+    if (
+      stateRef.current.isAuthenticated &&
+      auth.currentUser &&
+      navigator.onLine &&
+      retryCloudSaveAttemptsRef.current < 5
+    ) {
+      const delayMs = 4000 * Math.pow(2, retryCloudSaveAttemptsRef.current);
+      retryCloudSaveAttemptsRef.current += 1;
+      retryCloudSaveTimerRef.current = setTimeout(() => {
+        retryCloudSaveTimerRef.current = null;
+        void flushCloudSave();
+      }, delayMs);
+    }
+    return false;
+  };
+
+  const scheduleCloudSave = (delayMs = 500) => {
+    if (pendingCloudSaveTimerRef.current) {
+      clearTimeout(pendingCloudSaveTimerRef.current);
+      pendingCloudSaveTimerRef.current = null;
+    }
+    if (retryCloudSaveTimerRef.current) {
+      clearTimeout(retryCloudSaveTimerRef.current);
+      retryCloudSaveTimerRef.current = null;
+    }
+    setCloudSyncStatus('syncing');
+    pendingCloudSaveTimerRef.current = setTimeout(() => {
+      pendingCloudSaveTimerRef.current = null;
+      void flushCloudSave();
+    }, delayMs);
+  };
+
+  const scheduleCloudSaveRef = useRef(scheduleCloudSave);
+  scheduleCloudSaveRef.current = scheduleCloudSave;
+
+  // Clean up any pending cloud timers strictly on provider unmount
+  useEffect(() => {
+    return () => {
+      if (pendingCloudSaveTimerRef.current) {
+        clearTimeout(pendingCloudSaveTimerRef.current);
+        pendingCloudSaveTimerRef.current = null;
+      }
+      if (retryCloudSaveTimerRef.current) {
+        clearTimeout(retryCloudSaveTimerRef.current);
+        retryCloudSaveTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Save locally immediately and schedule serialized debounced sync to Firebase Firestore
   useEffect(() => {
     saveERPState(state);
 
@@ -787,11 +951,24 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (isSyncingFromCloud.current || suppressMutationTrackingRef.current) {
       isSyncingFromCloud.current = false;
       suppressMutationTrackingRef.current = false;
+      if (
+        isInitialCloudLoadDone.current &&
+        state.isAuthenticated &&
+        auth.currentUser &&
+        navigator.onLine &&
+        (localMutationSeqRef.current > syncedMutationSeqRef.current ||
+          getSyncMetadata().hasPendingCloudSync) &&
+        !isCloudSaveInFlightRef.current &&
+        pendingCloudSaveTimerRef.current === null
+      ) {
+        scheduleCloudSave(500);
+      }
       return;
     }
 
     if (sharedChanged && state.isAuthenticated) {
       hasUserMutatedRef.current = true;
+      localMutationSeqRef.current += 1;
       markLocalDataModified();
     }
 
@@ -806,65 +983,34 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    if (!sharedChanged && !getSyncMetadata().hasPendingCloudSync) {
+    const hasPending =
+      sharedChanged ||
+      localMutationSeqRef.current > syncedMutationSeqRef.current ||
+      getSyncMetadata().hasPendingCloudSync;
+
+    if (!hasPending) {
       return;
     }
 
-    setCloudSyncStatus('syncing');
-    if (pendingCloudSaveTimerRef.current) {
-      clearTimeout(pendingCloudSaveTimerRef.current);
-    }
-    const timer = setTimeout(async () => {
-      pendingCloudSaveTimerRef.current = null;
-      try {
-        const nowIso = new Date().toISOString();
-        const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
-        const latestState = stateRef.current;
-        const success = await saveERPStateToCloud(latestState, nowIso, {
-          businessId: latestState.currentBusinessId,
-        });
-        if (success) {
-          markCloudSyncCompleted(nowIso, syncedMutationAt);
-          setLastCloudSyncTime(new Date());
-          setCloudSyncStatus('synced');
-        } else {
-          setCloudSyncStatus('error');
-        }
-      } catch {
-        setCloudSyncStatus('error');
-      }
-    }, 500);
-    pendingCloudSaveTimerRef.current = timer;
-
-    return () => {
-      clearTimeout(timer);
-      if (pendingCloudSaveTimerRef.current === timer) {
-        pendingCloudSaveTimerRef.current = null;
-      }
-    };
+    scheduleCloudSave(500);
   }, [state]);
 
   useEffect(() => {
     const handleOnline = () => {
       setIsOffline(false);
       const current = stateRef.current;
-      if (!current.isAuthenticated || !auth.currentUser || !getSyncMetadata().hasPendingCloudSync) {
+      if (
+        !current.isAuthenticated ||
+        !auth.currentUser ||
+        !(
+          localMutationSeqRef.current > syncedMutationSeqRef.current ||
+          getSyncMetadata().hasPendingCloudSync
+        )
+      ) {
         return;
       }
-      setCloudSyncStatus('syncing');
-      const nowIso = new Date().toISOString();
-      const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
-      saveERPStateToCloud(current, nowIso, { businessId: current.currentBusinessId })
-        .then((ok) => {
-          if (ok) {
-            markCloudSyncCompleted(nowIso, syncedMutationAt);
-            setLastCloudSyncTime(new Date());
-            setCloudSyncStatus('synced');
-          } else {
-            setCloudSyncStatus('error');
-          }
-        })
-        .catch(() => setCloudSyncStatus('error'));
+      retryCloudSaveAttemptsRef.current = 0;
+      void flushCloudSave();
     };
     const handleOffline = () => {
       setIsOffline(true);
@@ -874,12 +1020,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (document.visibilityState === 'hidden') {
         const current = stateRef.current;
         saveERPState(current);
-        if (current.isAuthenticated && auth.currentUser && navigator.onLine && getSyncMetadata().hasPendingCloudSync) {
-          const nowIso = new Date().toISOString();
-          const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
-          void saveERPStateToCloud(current, nowIso, { businessId: current.currentBusinessId }).then((ok) => {
-            if (ok) markCloudSyncCompleted(nowIso, syncedMutationAt);
-          });
+        if (
+          current.isAuthenticated &&
+          auth.currentUser &&
+          navigator.onLine &&
+          (pendingCloudSaveTimerRef.current !== null ||
+            localMutationSeqRef.current > syncedMutationSeqRef.current ||
+            getSyncMetadata().hasPendingCloudSync)
+        ) {
+          void flushCloudSave();
         }
       }
     };
@@ -897,30 +1046,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Force manual cloud sync
   const forceCloudSync = async (): Promise<boolean> => {
-    if (!navigator.onLine) {
-      setCloudSyncStatus('offline');
-      return false;
-    }
-    setCloudSyncStatus('syncing');
-    try {
-      const nowIso = new Date().toISOString();
-      const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
-      const success = await saveERPStateToCloud(stateRef.current, nowIso, {
-        businessId: stateRef.current.currentBusinessId,
-      });
-      if (success) {
-        markCloudSyncCompleted(nowIso, syncedMutationAt);
-        setLastCloudSyncTime(new Date());
-        setCloudSyncStatus('synced');
-        return true;
-      } else {
-        setCloudSyncStatus('error');
-        return false;
-      }
-    } catch {
-      setCloudSyncStatus('error');
-      return false;
-    }
+    retryCloudSaveAttemptsRef.current = 0;
+    return flushCloudSave();
   };
 
   // Active Business, Location, User with resilient fallbacks
@@ -1549,10 +1676,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const logout = (reasonMessage?: string) => {
-    const hadPendingTimer = Boolean(pendingCloudSaveTimerRef.current);
+    const hadPendingTimer = Boolean(pendingCloudSaveTimerRef.current || retryCloudSaveTimerRef.current);
     if (pendingCloudSaveTimerRef.current) {
       clearTimeout(pendingCloudSaveTimerRef.current);
       pendingCloudSaveTimerRef.current = null;
+    }
+    if (retryCloudSaveTimerRef.current) {
+      clearTimeout(retryCloudSaveTimerRef.current);
+      retryCloudSaveTimerRef.current = null;
     }
 
     const snapshotToFlush = stateRef.current;
@@ -1574,20 +1705,31 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return next;
     });
 
+    const targetSeqAtLogout = localMutationSeqRef.current;
     const logoutEpoch = beginFirebaseAuthAction();
     const flushAndSignOut = async () => {
       try {
         if (
           auth.currentUser &&
           navigator.onLine &&
-          (hadPendingTimer || getSyncMetadata().hasPendingCloudSync)
+          (hadPendingTimer ||
+            targetSeqAtLogout > syncedMutationSeqRef.current ||
+            getSyncMetadata().hasPendingCloudSync)
         ) {
           const nowIso = new Date().toISOString();
           const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
-          const ok = await saveERPStateToCloud(snapshotToFlush, nowIso, {
-            businessId: snapshotToFlush.currentBusinessId,
-          });
+          isCloudSaveInFlightRef.current = true;
+          lastOwnWriteUpdatedAtRef.current = nowIso;
+          let ok = false;
+          try {
+            ok = await saveERPStateToCloud(snapshotToFlush, nowIso, {
+              businessId: snapshotToFlush.currentBusinessId,
+            });
+          } finally {
+            isCloudSaveInFlightRef.current = false;
+          }
           if (ok) {
+            syncedMutationSeqRef.current = Math.max(syncedMutationSeqRef.current, targetSeqAtLogout);
             markCloudSyncCompleted(nowIso, syncedMutationAt);
           }
         }
@@ -3133,7 +3275,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const recordSale = (sale: Omit<Sale, 'id'>) => {
     if (!hasPermission('manage_sales') && !hasPermission('access_pos')) return;
-    const newSale: Sale = { ...sale, id: `sal-${Date.now()}` };
+    const newSale: Sale = {
+      ...sale,
+      id: `sal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    };
+
+    hasUserMutatedRef.current = true;
+    localMutationSeqRef.current += 1;
+    markLocalDataModified();
 
     setState((prev) => {
       // Update customer balance if due
@@ -3147,20 +3296,39 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return c;
       });
 
-      // Deduct stock if sale is final
+      // Deduct stock if sale is final (handles both single products and variable product variations)
       const updatedProducts = prev.products.map((p) => {
-        const item = newSale.items.find((i) => i.productId === p.id);
-        if (item && newSale.status === 'final') {
-          const currentQty = p.locationStock[newSale.locationId] ?? 0;
-          return {
-            ...p,
-            locationStock: {
-              ...p.locationStock,
-              [newSale.locationId]: Math.max(0, currentQty - item.quantity),
-            },
-          };
+        if (newSale.status !== 'final') return p;
+        const matchingItems = newSale.items.filter((i) => i.productId === p.id);
+        if (matchingItems.length === 0) return p;
+
+        let nextLocationStock = { ...(p.locationStock || {}) };
+        let nextVariations = p.variations ? p.variations.map((v) => ({ ...v, locationStock: { ...(v.locationStock || {}) } })) : undefined;
+
+        for (const item of matchingItems) {
+          if (item.variationId && nextVariations) {
+            nextVariations = nextVariations.map((v) => {
+              if (v.id !== item.variationId) return v;
+              const currentVarQty = v.locationStock[newSale.locationId] ?? 0;
+              return {
+                ...v,
+                locationStock: {
+                  ...v.locationStock,
+                  [newSale.locationId]: Math.max(0, currentVarQty - item.quantity),
+                },
+              };
+            });
+          } else {
+            const currentQty = nextLocationStock[newSale.locationId] ?? 0;
+            nextLocationStock[newSale.locationId] = Math.max(0, currentQty - item.quantity);
+          }
         }
-        return p;
+
+        return {
+          ...p,
+          locationStock: nextLocationStock,
+          ...(nextVariations ? { variations: nextVariations } : {}),
+        };
       });
 
       return {
@@ -4274,6 +4442,17 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const resetAllData = () => {
     if (!isFirebaseAdmin && !hasPermission('manage_settings')) return;
+    if (pendingCloudSaveTimerRef.current) {
+      clearTimeout(pendingCloudSaveTimerRef.current);
+      pendingCloudSaveTimerRef.current = null;
+    }
+    if (retryCloudSaveTimerRef.current) {
+      clearTimeout(retryCloudSaveTimerRef.current);
+      retryCloudSaveTimerRef.current = null;
+    }
+    retryCloudSaveAttemptsRef.current = 0;
+    localMutationSeqRef.current = 0;
+    syncedMutationSeqRef.current = 0;
     const fresh = resetERPState();
     suppressMutationTrackingRef.current = true;
     stateRef.current = fresh;

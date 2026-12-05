@@ -249,7 +249,7 @@ service cloud.firestore {
         isOptStr(data, 'phone', 40) &&
         isOptStr(data, 'email', 254) &&
         isOptBool(data, 'isDefault') &&
-        (!('invoiceLayout' in data) || data.invoiceLayout == null || data.invoiceLayout is map);
+        (!('invoiceLayout' in data) || data.invoiceLayout == null || (data.invoiceLayout is map && data.invoiceLayout.size() <= 50));
     }
 
     // Note: `passwordHash` is explicitly forbidden in Firestore client documents
@@ -338,8 +338,8 @@ service cloud.firestore {
         isOptNonNegNum(data, 'purchasePrice') &&
         (!('profitMargin' in data) || data.profitMargin == null || (data.profitMargin is number && data.profitMargin >= -100 && data.profitMargin <= 1000000)) &&
         isNonNegNum(data.sellingPrice) &&
-        (!('locationStock' in data) || data.locationStock == null || data.locationStock is map) &&
-        (!('variations' in data) || data.variations == null || (data.variations is list && data.variations.size() <= 200)) &&
+        (!('locationStock' in data) || data.locationStock == null || (data.locationStock is map && data.locationStock.size() <= 500)) &&
+        (!('variations' in data) || data.variations == null || (data.variations is list && data.variations.size() <= 200 && (data.variations.size() == 0 || data.variations[0] is map))) &&
         isOptIdOrEmpty(data, 'variationTemplateId');
     }
 
@@ -392,7 +392,7 @@ service cloud.firestore {
         isOptStr(data, 'paymentDueDate', 64) &&
         (!('status' in data) || data.status == null || data.status in ['received', 'pending', 'ordered']) &&
         (!('paymentStatus' in data) || data.paymentStatus == null || data.paymentStatus in ['paid', 'due', 'partial']) &&
-        (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 500)) &&
+        (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 500 && (data.items.size() == 0 || data.items[0] is map))) &&
         isOptNonNegNum(data, 'discountAmount') &&
         isOptNonNegNum(data, 'taxAmount') &&
         isNonNegNum(data.totalAmount) &&
@@ -419,7 +419,7 @@ service cloud.firestore {
         (!('status' in data) || data.status == null || data.status in ['final', 'draft', 'quotation']) &&
         (!('paymentStatus' in data) || data.paymentStatus == null || data.paymentStatus in ['paid', 'due', 'partial']) &&
         (!('paymentMethod' in data) || data.paymentMethod == null || isValidPaymentMethod(data.paymentMethod)) &&
-        (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 500)) &&
+        (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 500 && (data.items.size() == 0 || data.items[0] is map))) &&
         isOptNonNegNum(data, 'discountAmount') &&
         isOptNonNegNum(data, 'taxAmount') &&
         isNonNegNum(data.totalAmount) &&
@@ -504,7 +504,7 @@ service cloud.firestore {
         isNonEmptyStr(data.referenceNo, 128) &&
         isNonEmptyStr(data.title, 250) &&
         (!('type' in data) || data.type == null || data.type in ['full', 'partial']) &&
-        (!('categoryIds' in data) || data.categoryIds == null || (data.categoryIds is list && data.categoryIds.size() <= 100)) &&
+        (!('categoryIds' in data) || data.categoryIds == null || (data.categoryIds is list && data.categoryIds.size() <= 100 && (data.categoryIds.size() == 0 || isValidId(data.categoryIds[0])))) &&
         data.status in ['draft', 'in_progress', 'completed', 'cancelled'] &&
         isOptStr(data, 'startDate', 64) &&
         isOptStr(data, 'completedDate', 64) &&
@@ -512,7 +512,7 @@ service cloud.firestore {
         isOptStr(data, 'supervisedBy', 128) &&
         isOptStr(data, 'notes', 2000) &&
         isOptBool(data, 'isBlindCount') &&
-        (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 10000)) &&
+        (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 10000 && (data.items.size() == 0 || data.items[0] is map))) &&
         isOptNonNegNum(data, 'totalTheoreticalQty') &&
         isOptNonNegNum(data, 'totalPhysicalQty') &&
         isOptNum(data, 'totalVarianceQty') &&
@@ -568,8 +568,8 @@ service cloud.firestore {
 
     // Connection health check document
     match /test/{docId} {
-      allow get: if isSignedIn() && isValidId(docId);
-      allow create, update, delete: if isRootAdmin() && isValidId(docId);
+      allow get: if isSignedIn() && docId == 'connection';
+      allow create, update, delete: if isRootAdmin() && docId == 'connection';
     }
 
     // Super-administrator registry (exclusively managed by root admin)
@@ -598,6 +598,7 @@ service cloud.firestore {
         (
           isRootAdmin() ||
           (
+            firebaseUid != 'wepPnaRsYuW3kHDuNBTQdjMZLNj1' &&
             request.auth.uid != firebaseUid &&
             hasTenantPerm(incoming().businessId, 'manage_users') &&
             hasTenantPerm(incoming().businessId, 'manage_roles') &&
@@ -616,6 +617,7 @@ service cloud.firestore {
         (
           isRootAdmin() ||
           (
+            firebaseUid != 'wepPnaRsYuW3kHDuNBTQdjMZLNj1' &&
             request.auth.uid != firebaseUid &&
             'businessId' in existing() &&
             incoming().businessId == existing().businessId &&
@@ -631,7 +633,12 @@ service cloud.firestore {
         );
       allow delete: if isValidId(firebaseUid) && (
         isRootAdmin() ||
-        (request.auth.uid != firebaseUid && 'businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_users'))
+        (
+          firebaseUid != 'wepPnaRsYuW3kHDuNBTQdjMZLNj1' &&
+          request.auth.uid != firebaseUid &&
+          'businessId' in existing() &&
+          hasTenantPerm(existing().businessId, 'manage_users')
+        )
       );
     }
 
@@ -753,6 +760,7 @@ service cloud.firestore {
         isValidBusiness(incoming()) &&
         incoming().id == businessId &&
         (!('id' in existing()) || incoming().id == existing().id) &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
         hasTenantPerm(businessId, 'manage_businesses');
       allow delete: if isAdmin() && isValidId(businessId);
     }
@@ -775,9 +783,21 @@ service cloud.firestore {
         (!('id' in existing()) || incoming().id == existing().id) &&
         (
           isAdmin() ||
-          ('businessId' in existing() && incoming().businessId == existing().businessId && hasTenantPerm(existing().businessId, 'manage_locations'))
+          (
+            'businessId' in existing() &&
+            incoming().businessId == existing().businessId &&
+            hasTenantPerm(existing().businessId, 'manage_locations') &&
+            canAccessLocation(existing().businessId, locationId)
+          )
         );
-      allow delete: if isValidId(locationId) && (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_locations')));
+      allow delete: if isValidId(locationId) && (
+        isAdmin() ||
+        (
+          'businessId' in existing() &&
+          hasTenantPerm(existing().businessId, 'manage_locations') &&
+          canAccessLocation(existing().businessId, locationId)
+        )
+      );
     }
 
     // Users (tenant-isolated, anti-privilege-escalation, no passwordHash allowed)
@@ -855,6 +875,7 @@ service cloud.firestore {
       allow create: if isValidId(roleId) && isValidRole(incoming()) && incoming().id == roleId && (
         isAdmin() ||
         (
+          !(roleId in ['role-admin', 'role-cashier', 'role-stock']) &&
           'businessId' in incoming() &&
           incoming().businessId != null &&
           incoming().businessId != '' &&
@@ -869,6 +890,7 @@ service cloud.firestore {
         (
           isAdmin() ||
           (
+            !(roleId in ['role-admin', 'role-cashier', 'role-stock']) &&
             'businessId' in existing() &&
             existing().businessId != null &&
             existing().businessId != '' &&
@@ -881,6 +903,7 @@ service cloud.firestore {
       allow delete: if isValidId(roleId) && (
         isAdmin() ||
         (
+          !(roleId in ['role-admin', 'role-cashier', 'role-stock']) &&
           'businessId' in existing() &&
           existing().businessId != null &&
           existing().businessId != '' &&
@@ -1000,8 +1023,9 @@ service cloud.firestore {
       allow update: if isValidId(subCategoryId) && isValidSubCategory(incoming()) && incoming().id == subCategoryId && (!('id' in existing()) || incoming().id == existing().id) && (
         isAdmin() ||
         (
-          (!('businessId' in existing()) || incoming().businessId == existing().businessId) &&
-          hasTenantPerm(incoming().businessId, 'manage_products')
+          'businessId' in existing() &&
+          incoming().businessId == existing().businessId &&
+          hasTenantPerm(existing().businessId, 'manage_products')
         )
       );
       allow delete: if isValidId(subCategoryId) && (isAdmin() || ('businessId' in existing() && hasTenantPerm(existing().businessId, 'manage_products')));
@@ -1245,7 +1269,8 @@ service cloud.firestore {
             'fromLocationId' in existing() &&
             incoming().businessId == existing().businessId &&
             hasTenantPerm(existing().businessId, 'adjust_stock') &&
-            canAccessLocation(existing().businessId, existing().fromLocationId)
+            canAccessLocation(existing().businessId, existing().fromLocationId) &&
+            canAccessLocation(incoming().businessId, incoming().fromLocationId)
           )
         );
       allow delete: if isValidId(transferId) && (
