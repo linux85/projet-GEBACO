@@ -23,6 +23,7 @@ import {
   writeBatch,
   query,
   where,
+  limit,
   QueryConstraint,
 } from 'firebase/firestore';
 import {
@@ -42,6 +43,7 @@ import {
   getQueuedCloudEntityDeletions,
   removeQueuedCloudEntityDeletions,
 } from './storage';
+import { Sale } from '../types';
 
 // Initialize Firebase App
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
@@ -177,6 +179,7 @@ export interface CloudStateLoadResult {
   data: ERPSharedData | null;
   updatedAt?: string;
   accessProfile?: CloudUserAccessProfile | null;
+  accessError?: string;
 }
 
 function stripUndefinedFields<T extends Record<string, any>>(obj: T): T {
@@ -698,7 +701,13 @@ export async function loadERPStateFromCloudDetailed(
     if (!isRoot) {
       accessProfile = await fetchCurrentUserAccessProfile();
       if (!accessProfile || !accessProfile.isActive) {
-        return { status: 'missing', data: null, accessProfile };
+        return {
+          status: 'missing',
+          data: null,
+          accessProfile,
+          accessError:
+            "Profil d'accès cloud (/user_access) introuvable ou inactif. Demandez à l'administrateur de synchroniser votre compte.",
+        };
       }
       targetDocId = accessProfile.businessId || preferredBusinessId || 'biz-1';
       path = `${CLOUD_STATE_COLLECTION}/${targetDocId}`;
@@ -710,10 +719,63 @@ export async function loadERPStateFromCloudDetailed(
       if (data) {
         const parsed = await readERPStatePayloadDoc(targetDocId, data);
         if (parsed) {
+          const masterUpdatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : undefined;
+
+          // Root Admin: reconcile any newer sales/contacts saved in isolated tenant docs (`erp_state/{bizId}`)
+          if (isRoot && Array.isArray(parsed.businesses) && parsed.businesses.length > 0) {
+            const masterMs = masterUpdatedAt ? Date.parse(masterUpdatedAt) : 0;
+            const queuedDeletedSaleIds = new Set(
+              getQueuedCloudEntityDeletions()
+                .filter((d) => d.collection === 'sales')
+                .map((d) => d.id)
+            );
+            const existingSaleIds = new Set((parsed.sales || []).map((s) => s.id));
+            const existingContactIds = new Set((parsed.contacts || []).map((c) => c.id));
+            const existingLogIds = new Set((parsed.registerLogs || []).map((r) => r.id));
+
+            for (const biz of parsed.businesses.slice(0, 10)) {
+              if (!biz?.id || !VALID_ID_REGEX.test(biz.id)) continue;
+              try {
+                const tenantSnap = await getDoc(doc(db, CLOUD_STATE_COLLECTION, biz.id));
+                if (!tenantSnap.exists()) continue;
+                const tenantMeta = tenantSnap.data();
+                if (!tenantMeta) continue;
+                const tenantUpdatedAt =
+                  typeof tenantMeta.updatedAt === 'string' ? tenantMeta.updatedAt : '';
+                const tenantMs = tenantUpdatedAt ? Date.parse(tenantUpdatedAt) : 0;
+                if (masterMs && tenantMs && tenantMs <= masterMs) continue;
+
+                const tenantParsed = await readERPStatePayloadDoc(biz.id, tenantMeta);
+                if (!tenantParsed) continue;
+
+                for (const s of tenantParsed.sales || []) {
+                  if (s?.id && !existingSaleIds.has(s.id) && !queuedDeletedSaleIds.has(s.id)) {
+                    parsed.sales = [s, ...(parsed.sales || [])];
+                    existingSaleIds.add(s.id);
+                  }
+                }
+                for (const c of tenantParsed.contacts || []) {
+                  if (c?.id && !existingContactIds.has(c.id)) {
+                    parsed.contacts = [...(parsed.contacts || []), c];
+                    existingContactIds.add(c.id);
+                  }
+                }
+                for (const r of tenantParsed.registerLogs || []) {
+                  if (r?.id && !existingLogIds.has(r.id)) {
+                    parsed.registerLogs = [r, ...(parsed.registerLogs || [])];
+                    existingLogIds.add(r.id);
+                  }
+                }
+              } catch {
+                // Non-fatal tenant reconciliation failure
+              }
+            }
+          }
+
           return {
             status: 'found',
             data: parsed,
-            updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : undefined,
+            updatedAt: masterUpdatedAt,
             accessProfile,
           };
         }
@@ -743,18 +805,20 @@ export async function loadERPStateFromCloud(preferredBusinessId?: string): Promi
 export function subscribeToERPStateCloud(
   onUpdate: (data: ERPSharedData, updatedAt?: string) => void,
   onError?: (err: any) => void,
-  preferredBusinessId?: string
+  preferredBusinessId?: string,
+  options?: { forceTenantDoc?: boolean }
 ): () => void {
   if (!auth.currentUser) {
     return () => {};
   }
 
   const isRoot = isCurrentFirebaseRootAdmin();
-  if (!isRoot && !preferredBusinessId) {
+  const useTenantDoc = Boolean(options?.forceTenantDoc || !isRoot);
+  if (useTenantDoc && !preferredBusinessId) {
     return () => {};
   }
 
-  const targetDocId = isRoot ? CLOUD_MASTER_DOC_ID : preferredBusinessId!;
+  const targetDocId = useTenantDoc ? preferredBusinessId! : CLOUD_MASTER_DOC_ID;
   const docRef = doc(db, CLOUD_STATE_COLLECTION, targetDocId);
   const path = `${CLOUD_STATE_COLLECTION}/${targetDocId}`;
   let snapshotSeq = 0;
@@ -786,6 +850,266 @@ export function subscribeToERPStateCloud(
         handleFirestoreError(error, OperationType.GET, path);
       }
       if (onError) onError(error);
+    }
+  );
+
+  return unsubscribe;
+}
+
+const VALID_SALE_PAYMENT_METHODS = new Set([
+  'cash',
+  'card',
+  'mobile_money',
+  'bank_transfer',
+  'check',
+]);
+
+export function sanitizeSaleForFirestore(
+  s: Sale,
+  fallbackBusinessId = 'biz-1',
+  fallbackLocationId = 'loc-1'
+): Record<string, any> {
+  const cleanItems = Array.isArray(s.items)
+    ? s.items.slice(0, 500).map((it) =>
+        stripUndefinedFields({
+          productId: sanitizeIdOrFallback(it.productId, 'prd-1'),
+          variationId: sanitizeOptId(it.variationId),
+          productName: String(it.productName || 'Article').slice(0, 250),
+          unitPrice: safeNonNegNum(it.unitPrice),
+          quantity: safeNonNegNum(it.quantity, 1),
+          taxAmount: safeNonNegNum(it.taxAmount),
+          discountAmount: safeNonNegNum(it.discountAmount),
+          subtotal: safeNonNegNum(it.subtotal),
+        })
+      )
+    : [];
+
+  const status =
+    s.status === 'final' || s.status === 'draft' || s.status === 'quotation'
+      ? s.status
+      : 'final';
+  const paymentStatus =
+    s.paymentStatus === 'paid' || s.paymentStatus === 'due' || s.paymentStatus === 'partial'
+      ? s.paymentStatus
+      : status === 'final'
+      ? 'paid'
+      : 'due';
+  const paymentMethod = VALID_SALE_PAYMENT_METHODS.has(s.paymentMethod)
+    ? s.paymentMethod
+    : 'cash';
+
+  return stripUndefinedFields(
+    pickAllowedFields(
+      {
+        id: sanitizeIdOrFallback(s.id, `sal-${Date.now()}`),
+        businessId: sanitizeIdOrFallback(s.businessId, fallbackBusinessId),
+        locationId: sanitizeIdOrFallback(s.locationId, fallbackLocationId),
+        customerId: sanitizeIdOrFallback(s.customerId, 'cnt-walkin'),
+        userId: sanitizeOptId(s.userId),
+        invoiceNo: String(s.invoiceNo || s.id || 'FAC').slice(0, 128),
+        saleDate: String(s.saleDate || new Date().toISOString().split('T')[0]).slice(0, 64),
+        status,
+        paymentStatus,
+        paymentMethod,
+        items: cleanItems,
+        discountAmount: safeNonNegNum(s.discountAmount),
+        taxAmount: safeNonNegNum(s.taxAmount),
+        totalAmount: safeNonNegNum(s.totalAmount),
+        paidAmount: safeNonNegNum(s.paidAmount),
+        dueAmount: safeNonNegNum(s.dueAmount),
+        notes: s.notes !== undefined && s.notes !== null ? String(s.notes).slice(0, 2000) : undefined,
+        isExpress: typeof s.isExpress === 'boolean' ? s.isExpress : undefined,
+      },
+      [
+        'id',
+        'businessId',
+        'locationId',
+        'customerId',
+        'userId',
+        'invoiceNo',
+        'saleDate',
+        'status',
+        'paymentStatus',
+        'paymentMethod',
+        'items',
+        'discountAmount',
+        'taxAmount',
+        'totalAmount',
+        'paidAmount',
+        'dueAmount',
+        'notes',
+        'isExpress',
+      ]
+    )
+  );
+}
+
+/**
+ * Persist a single sale/quotation directly to Firestore `/sales/{saleId}` so it syncs
+ * immediately across cashiers and administrators.
+ */
+export async function saveSaleDocToFirestore(
+  sale: Sale,
+  fallbackBusinessId?: string,
+  fallbackLocationId?: string
+): Promise<{ ok: boolean; error?: string }> {
+  const saleId = typeof sale?.id === 'string' ? sale.id.trim() : '';
+  if (!VALID_ID_REGEX.test(saleId)) {
+    return { ok: false, error: 'Identifiant de vente invalide.' };
+  }
+  try {
+    await auth.authStateReady().catch(() => {});
+    if (!auth.currentUser) {
+      return { ok: false, error: 'Authentification Firebase requise.' };
+    }
+    const isRoot = isCurrentFirebaseRootAdmin();
+    let effectiveBizId = fallbackBusinessId || sale.businessId || 'biz-1';
+    if (!isRoot) {
+      const accessProfile = await fetchCurrentUserAccessProfile();
+      if (!accessProfile || !accessProfile.isActive) {
+        return {
+          ok: false,
+          error: "Profil d'accès Firestore (/user_access) introuvable ou inactif.",
+        };
+      }
+      effectiveBizId = accessProfile.businessId || effectiveBizId;
+    }
+
+    const cleanSale = sanitizeSaleForFirestore(
+      { ...sale, businessId: isRoot ? sale.businessId || effectiveBizId : effectiveBizId },
+      effectiveBizId,
+      fallbackLocationId || sale.locationId || 'loc-1'
+    );
+    await setDoc(doc(db, 'sales', saleId), cleanSale);
+    return { ok: true };
+  } catch (err: any) {
+    if (auth.currentUser) {
+      handleFirestoreError(err, OperationType.WRITE, `sales/${saleId}`);
+    }
+    return { ok: false, error: err?.message || 'Échec sauvegarde /sales' };
+  }
+}
+
+/**
+ * Batch-persist imported sales/quotations directly to Firestore `/sales`
+ */
+export async function saveMultipleSaleDocsToFirestore(
+  sales: Sale[],
+  fallbackBusinessId?: string,
+  fallbackLocationId?: string
+): Promise<{ ok: boolean; error?: string }> {
+  const validSales = (sales || []).filter((s) => s?.id && VALID_ID_REGEX.test(s.id));
+  if (validSales.length === 0) return { ok: true };
+  try {
+    await auth.authStateReady().catch(() => {});
+    if (!auth.currentUser) {
+      return { ok: false, error: 'Authentification Firebase requise.' };
+    }
+    const isRoot = isCurrentFirebaseRootAdmin();
+    let forcedBizId: string | undefined;
+    if (!isRoot) {
+      const accessProfile = await fetchCurrentUserAccessProfile();
+      if (!accessProfile || !accessProfile.isActive) {
+        return { ok: false, error: "Profil d'accès Firestore introuvable ou inactif." };
+      }
+      forcedBizId = accessProfile.businessId;
+    }
+
+    const batchSize = 400;
+    for (let i = 0; i < validSales.length; i += batchSize) {
+      const batch = writeBatch(db);
+      const chunk = validSales.slice(i, i + batchSize);
+      for (const s of chunk) {
+        const effBiz = forcedBizId || s.businessId || fallbackBusinessId || 'biz-1';
+        const cleanSale = sanitizeSaleForFirestore(
+          { ...s, businessId: effBiz },
+          effBiz,
+          fallbackLocationId || s.locationId || 'loc-1'
+        );
+        batch.set(doc(db, 'sales', s.id), cleanSale);
+      }
+      await batch.commit();
+    }
+    return { ok: true };
+  } catch (err: any) {
+    if (auth.currentUser) {
+      handleFirestoreError(err, OperationType.WRITE, 'sales');
+    }
+    return { ok: false, error: err?.message || 'Échec import /sales' };
+  }
+}
+
+export interface SalesCloudSnapshotUpdate {
+  sales: Sale[];
+  removedIds: string[];
+  isInitial: boolean;
+}
+
+/**
+ * Real-time subscription to `/sales` collection scoped by role, tenant `businessId`, and `locationIds`
+ * so sales & quotations created by any user appear immediately in Historique des Ventes.
+ */
+export function subscribeToSalesCloud(options: {
+  onUpdate: (update: SalesCloudSnapshotUpdate) => void;
+  onError?: (err: any) => void;
+  businessId?: string;
+  locationIds?: string[];
+  canReadSales?: boolean;
+}): () => void {
+  if (!auth.currentUser) return () => {};
+
+  const isRoot = isCurrentFirebaseRootAdmin();
+  if (!isRoot && (!options.canReadSales || !options.businessId)) {
+    return () => {};
+  }
+
+  let salesQuery;
+  if (isRoot) {
+    salesQuery = query(collection(db, 'sales'), limit(500));
+  } else {
+    const constraints: QueryConstraint[] = [
+      where('businessId', '==', options.businessId!),
+    ];
+    const restrictedLocs =
+      Array.isArray(options.locationIds) &&
+      options.locationIds.length > 0 &&
+      !options.locationIds.includes('all')
+        ? options.locationIds.slice(0, 10)
+        : null;
+    if (restrictedLocs && restrictedLocs.length === 1) {
+      constraints.push(where('locationId', '==', restrictedLocs[0]));
+    } else if (restrictedLocs && restrictedLocs.length > 1) {
+      constraints.push(where('locationId', 'in', restrictedLocs));
+    }
+    constraints.push(limit(500));
+    salesQuery = query(collection(db, 'sales'), ...constraints);
+  }
+
+  let isFirstSnapshot = true;
+
+  const unsubscribe = onSnapshot(
+    salesQuery,
+    (snapshot) => {
+      if (snapshot.metadata.hasPendingWrites) return;
+      const sales: Sale[] = snapshot.docs
+        .map((d) => d.data() as Sale)
+        .filter((s) => Boolean(s && typeof s.id === 'string' && typeof s.businessId === 'string'));
+      const removedIds = isFirstSnapshot
+        ? []
+        : snapshot
+            .docChanges()
+            .filter((change) => change.type === 'removed')
+            .map((change) => change.doc.id);
+
+      const wasInitial = isFirstSnapshot;
+      isFirstSnapshot = false;
+      options.onUpdate({ sales, removedIds, isInitial: wasInitial });
+    },
+    (error) => {
+      if (auth.currentUser) {
+        handleFirestoreError(error, OperationType.LIST, 'sales');
+      }
+      options.onError?.(error);
     }
   );
 
@@ -1704,15 +2028,31 @@ export async function provisionFirebaseUserWithPassword(
   password: string
 ): Promise<{ ok: boolean; uid?: string; reason?: string }> {
   const SECONDARY_APP_NAME = 'user-provisioning-app';
+  const trimmedEmail = email.trim();
   try {
     const existingSecondary = getApps().find((a) => a.name === SECONDARY_APP_NAME);
     const secondaryApp = existingSecondary || initializeApp(firebaseConfig, SECONDARY_APP_NAME);
     const secondaryAuth = getAuth(secondaryApp);
-    const cred = await createUserWithEmailAndPassword(secondaryAuth, email.trim(), password);
-    const uid = cred.user.uid;
-    await sendEmailVerification(cred.user).catch(() => {});
-    await firebaseSignOut(secondaryAuth);
-    return { ok: true, uid };
+    try {
+      const cred = await createUserWithEmailAndPassword(secondaryAuth, trimmedEmail, password);
+      const uid = cred.user.uid;
+      await sendEmailVerification(cred.user).catch(() => {});
+      await firebaseSignOut(secondaryAuth);
+      return { ok: true, uid };
+    } catch (innerErr: any) {
+      const code = innerErr?.code || 'unknown';
+      if (code === 'auth/email-already-in-use') {
+        try {
+          const existingCred = await signInWithEmailAndPassword(secondaryAuth, trimmedEmail, password);
+          const uid = existingCred.user.uid;
+          await firebaseSignOut(secondaryAuth);
+          return { ok: true, uid };
+        } catch {
+          return { ok: false, reason: code };
+        }
+      }
+      return { ok: false, reason: code };
+    }
   } catch (error: any) {
     const code = error?.code || 'unknown';
     return { ok: false, reason: code };

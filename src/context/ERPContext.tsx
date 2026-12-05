@@ -13,12 +13,17 @@ import {
   loadERPStateFromIndexedDB,
   hasIDBOverflowMarker,
   queueCloudEntityDeletions,
+  getQueuedCloudEntityDeletions,
   QueuedEntityDeletion,
 } from '../lib/storage';
 import {
   saveERPStateToCloud,
   loadERPStateFromCloudDetailed,
   subscribeToERPStateCloud,
+  saveSaleDocToFirestore,
+  saveMultipleSaleDocsToFirestore,
+  subscribeToSalesCloud,
+  SalesCloudSnapshotUpdate,
   syncUserAccessDirectory,
   fetchCurrentUserAccessProfile,
   CloudUserAccessProfile,
@@ -80,6 +85,7 @@ interface ERPContextType {
   lowStockAlerts: LowStockAlert[];
   isOffline: boolean;
   cloudSyncStatus: 'synced' | 'syncing' | 'offline' | 'error';
+  cloudSyncError: string | null;
   lastCloudSyncTime: Date | null;
   forceCloudSync: () => Promise<boolean>;
   isFirebaseAdmin: boolean;
@@ -300,6 +306,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [cloudSyncStatus, setCloudSyncStatus] = useState<'synced' | 'syncing' | 'offline' | 'error'>(
     navigator.onLine ? 'synced' : 'offline'
   );
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
   const [lastCloudSyncTime, setLastCloudSyncTime] = useState<Date | null>(null);
   const [logoutReason, setLogoutReason] = useState<string | null>(null);
   const [idleTimeoutMs, setIdleTimeoutMs] = useState<number>(DEFAULT_IDLE_TIMEOUT_MS);
@@ -315,8 +322,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const localMutationSeqRef = useRef<number>(0);
   const syncedMutationSeqRef = useRef<number>(0);
   const lastOwnWriteUpdatedAtRef = useRef<string | null>(null);
+  const masterUpdatedAtRef = useRef<string | null>(null);
   const pendingLogoutFlushRef = useRef<Promise<void> | null>(null);
   const cloudSnapshotUnsubRef = useRef<(() => void) | null>(null);
+  const cloudSalesByIdRef = useRef<Map<string, Sale>>(new Map());
+  const deletedSaleIdsRef = useRef<Set<string>>(new Set());
   const isInitialCloudLoadDone = useRef(false);
   const isSyncingFromCloud = useRef(false);
   const suppressMutationTrackingRef = useRef(false);
@@ -516,10 +526,75 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Initialize Cloud Sync with Firestore once Firebase Auth is ready
   useEffect(() => {
     let unsubscribeSnapshot: (() => void) | null = null;
+    let unsubscribeSalesSnapshot: (() => void) | null = null;
     let cancelled = false;
 
     // Reset initial cloud-load gate whenever Firebase auth user changes so login never races ahead and overwrites cloud
     isInitialCloudLoadDone.current = false;
+
+    const getBlockedDeletedSaleIds = (): Set<string> => {
+      const blocked = new Set<string>(deletedSaleIdsRef.current);
+      for (const q of getQueuedCloudEntityDeletions()) {
+        if (q.collection === 'sales') {
+          blocked.add(q.id);
+        }
+      }
+      return blocked;
+    };
+
+    const mergeLiveCloudSalesIntoState = (update: SalesCloudSnapshotUpdate) => {
+      const blockedDeleted = getBlockedDeletedSaleIds();
+      const canApplyRemovals = !hasUnsyncedLocalMutations();
+      const removedSet = new Set<string>();
+
+      for (const removedId of update.removedIds || []) {
+        if (canApplyRemovals && cloudSalesByIdRef.current.has(removedId)) {
+          removedSet.add(removedId);
+          cloudSalesByIdRef.current.delete(removedId);
+        }
+      }
+
+      for (const s of update.sales || []) {
+        if (s?.id && !blockedDeleted.has(s.id)) {
+          cloudSalesByIdRef.current.set(s.id, s);
+        }
+      }
+
+      if (cloudSalesByIdRef.current.size === 0 && removedSet.size === 0) return;
+
+      suppressMutationTrackingRef.current = true;
+      setState((prev) => {
+        const nextMap = new Map<string, Sale>();
+        for (const existing of prev.sales || []) {
+          if (existing?.id && !removedSet.has(existing.id) && !blockedDeleted.has(existing.id)) {
+            nextMap.set(existing.id, existing);
+          }
+        }
+        let changed = removedSet.size > 0 && nextMap.size !== (prev.sales || []).length;
+        for (const [id, cloudSale] of cloudSalesByIdRef.current.entries()) {
+          if (blockedDeleted.has(id)) continue;
+          const prevSale = nextMap.get(id);
+          if (!prevSale) {
+            nextMap.set(id, cloudSale);
+            changed = true;
+          } else if (JSON.stringify(prevSale) !== JSON.stringify(cloudSale)) {
+            nextMap.set(id, cloudSale);
+            changed = true;
+          }
+        }
+        if (!changed) {
+          suppressMutationTrackingRef.current = false;
+          return prev;
+        }
+        const mergedSales = Array.from(nextMap.values()).sort((a, b) =>
+          (b.saleDate || '').localeCompare(a.saleDate || '')
+        );
+        const next = normalizeERPState({ ...prev, sales: mergedSales });
+        saveERPState(next);
+        lastSavedSharedJsonRef.current = JSON.stringify(extractSharedERPData(next));
+        return next;
+      });
+    };
 
     async function initCloudSync() {
       if (!navigator.onLine) {
@@ -535,6 +610,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       // Firestore rules require an active authenticated Firebase client session (auth.currentUser)
       if (!firebaseAuthUid || !auth.currentUser || auth.currentUser.uid !== firebaseAuthUid) {
+        if (stateRef.current.isAuthenticated) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(
+            "Mode local uniquement : ce compte n'est pas authentifié sur Firebase Cloud. Les ventes créées ici ne seront pas visibles sur les autres postes."
+          );
+        }
         return;
       }
 
@@ -635,10 +716,28 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             validBizId
           );
 
+          // Preserve live /sales records fetched via subscribeToSalesCloud so erp_state never hides them
+          const blockedDeleted = getBlockedDeletedSaleIds();
+          const salesById = new Map<string, Sale>();
+          for (const s of cloudData.sales || []) {
+            if (s?.id && !blockedDeleted.has(s.id)) {
+              salesById.set(s.id, s);
+            }
+          }
+          for (const [id, liveSale] of cloudSalesByIdRef.current.entries()) {
+            if (!blockedDeleted.has(id) && !salesById.has(id)) {
+              salesById.set(id, liveSale);
+            }
+          }
+          const combinedSales = Array.from(salesById.values()).sort((a, b) =>
+            (b.saleDate || '').localeCompare(a.saleDate || '')
+          );
+
           const merged = normalizeERPState(
             {
               ...prev,
               ...cloudData,
+              sales: combinedSales,
               roles: syncedRoles,
               users: syncedUsers,
             },
@@ -667,6 +766,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return;
         }
 
+        if (!isRootAccount && cloudResult.accessError) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(cloudResult.accessError);
+          return;
+        }
+
         if (!isRootAccount && activeAccessProfile?.businessId) {
           resolvedBizId = activeAccessProfile.businessId;
         }
@@ -677,6 +782,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           cloudResult.data.businesses &&
           cloudResult.data.businesses.length > 0
         ) {
+          if (cloudResult.updatedAt) {
+            masterUpdatedAtRef.current = cloudResult.updatedAt;
+          }
           const syncMeta = getSyncMetadata();
           const localMutationMs = syncMeta.lastLocalMutationAt
             ? Date.parse(syncMeta.lastLocalMutationAt)
@@ -711,8 +819,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 retryCloudSaveAttemptsRef.current = 0;
                 setLastCloudSyncTime(new Date());
                 setCloudSyncStatus('synced');
+                setCloudSyncError(null);
               } else {
                 setCloudSyncStatus('error');
+                setCloudSyncError("Échec de synchronisation vers Firebase Cloud.");
               }
             }
           } else {
@@ -720,6 +830,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             markCloudSyncCompleted(cloudResult.updatedAt);
             setLastCloudSyncTime(new Date());
             setCloudSyncStatus('synced');
+            setCloudSyncError(null);
             if (isRootAccount) {
               syncServerDirectorySnapshot(stateRef.current);
             }
@@ -753,20 +864,29 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 retryCloudSaveAttemptsRef.current = 0;
                 setLastCloudSyncTime(new Date());
                 setCloudSyncStatus('synced');
+                setCloudSyncError(null);
               } else {
                 setCloudSyncStatus('error');
+                setCloudSyncError("Échec de synchronisation vers Firebase Cloud.");
               }
             }
           } else if (!cancelled) {
             setCloudSyncStatus('synced');
+            setCloudSyncError(null);
           }
         } else {
           // Read failed (network/permission): never overwrite Firestore with local state
-          if (!cancelled) setCloudSyncStatus('error');
+          if (!cancelled) {
+            setCloudSyncStatus('error');
+            setCloudSyncError("Impossible de lire les données cloud Firestore (vérifiez les permissions).");
+          }
         }
       } catch (err) {
         console.error('Error initializing cloud sync with Firestore:', err);
-        if (!cancelled) setCloudSyncStatus('error');
+        if (!cancelled) {
+          setCloudSyncStatus('error');
+          setCloudSyncError("Erreur de connexion avec Firebase Firestore.");
+        }
       } finally {
         if (!cancelled) {
           isInitialCloudLoadDone.current = true;
@@ -784,9 +904,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (cancelled || !auth.currentUser) return;
 
-      // Real-time listener for multi-device / multi-tab live sync
+      // Real-time listener for multi-device / multi-tab live sync of erp_state
       unsubscribeSnapshot = subscribeToERPStateCloud(
         (incomingData, incomingUpdatedAt) => {
+          if (incomingUpdatedAt) {
+            masterUpdatedAtRef.current = incomingUpdatedAt;
+          }
           if (incomingData && incomingData.businesses && incomingData.businesses.length > 0) {
             if (hasUnsyncedLocalMutations()) {
               return;
@@ -814,12 +937,31 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             markCloudSyncCompleted(incomingUpdatedAt);
             setLastCloudSyncTime(new Date());
             setCloudSyncStatus('synced');
+            setCloudSyncError(null);
           }
         },
         undefined,
         resolvedBizId
       );
       cloudSnapshotUnsubRef.current = unsubscribeSnapshot;
+
+      // Real-time listener on /sales collection so sales & quotations created by any user sync immediately
+      const canReadSalesCollection =
+        isRootAccount ||
+        Boolean(
+          activeAccessProfile?.isActive &&
+            activeAccessProfile.permissions.some(
+              (p) => p === 'view_sales' || p === 'manage_sales' || p === 'access_pos'
+            )
+        );
+      unsubscribeSalesSnapshot = subscribeToSalesCloud({
+        businessId: resolvedBizId,
+        locationIds: activeAccessProfile?.locationIds,
+        canReadSales: canReadSalesCollection,
+        onUpdate: (salesUpdate) => {
+          mergeLiveCloudSalesIntoState(salesUpdate);
+        },
+      });
     }
 
     initCloudSync();
@@ -832,8 +974,80 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           cloudSnapshotUnsubRef.current = null;
         }
       }
+      if (unsubscribeSalesSnapshot) {
+        unsubscribeSalesSnapshot();
+      }
     };
   }, [firebaseAuthUid]);
+
+  // Root Admin: listen to active tenant `erp_state/{currentBusinessId}` so sales saved by users on tenant docs merge seamlessly
+  useEffect(() => {
+    if (!firebaseAuthUid || !auth.currentUser || !state.isAuthenticated || !state.currentBusinessId) {
+      return;
+    }
+    const isRootAccount = isFirebaseAdminAccount({
+      uid: auth.currentUser.uid,
+      email: auth.currentUser.email,
+    });
+    if (!isRootAccount) return;
+
+    const bizId = state.currentBusinessId;
+    const unsubscribeTenant = subscribeToERPStateCloud(
+      (tenantData, tenantUpdatedAt) => {
+        if (!tenantData) return;
+        if (
+          tenantUpdatedAt &&
+          lastOwnWriteUpdatedAtRef.current &&
+          tenantUpdatedAt === lastOwnWriteUpdatedAtRef.current
+        ) {
+          return;
+        }
+        const masterMs = masterUpdatedAtRef.current ? Date.parse(masterUpdatedAtRef.current) : 0;
+        const tenantMs = tenantUpdatedAt ? Date.parse(tenantUpdatedAt) : 0;
+        if (masterMs && tenantMs && tenantMs <= masterMs) {
+          return;
+        }
+        if (hasUnsyncedLocalMutations()) return;
+
+        const blockedDeleted = new Set<string>(deletedSaleIdsRef.current);
+        for (const q of getQueuedCloudEntityDeletions()) {
+          if (q.collection === 'sales') blockedDeleted.add(q.id);
+        }
+
+        suppressMutationTrackingRef.current = true;
+        setState((prev) => {
+          const existingSaleIds = new Set((prev.sales || []).map((s) => s.id));
+          const newSales = (tenantData.sales || []).filter(
+            (s) => s?.id && !existingSaleIds.has(s.id) && !blockedDeleted.has(s.id)
+          );
+          const existingContactIds = new Set((prev.contacts || []).map((c) => c.id));
+          const newContacts = (tenantData.contacts || []).filter(
+            (c) => c?.id && !existingContactIds.has(c.id)
+          );
+          if (newSales.length === 0 && newContacts.length === 0) {
+            suppressMutationTrackingRef.current = false;
+            return prev;
+          }
+          newSales.forEach((s) => cloudSalesByIdRef.current.set(s.id, s));
+          const next = normalizeERPState({
+            ...prev,
+            sales: [...newSales, ...(prev.sales || [])].sort((a, b) =>
+              (b.saleDate || '').localeCompare(a.saleDate || '')
+            ),
+            contacts: [...(prev.contacts || []), ...newContacts],
+          });
+          saveERPState(next);
+          lastSavedSharedJsonRef.current = JSON.stringify(extractSharedERPData(next));
+          return next;
+        });
+      },
+      undefined,
+      bizId,
+      { forceTenantDoc: true }
+    );
+
+    return unsubscribeTenant;
+  }, [firebaseAuthUid, state.isAuthenticated, state.currentBusinessId]);
 
   const flushCloudSave = async (): Promise<boolean> => {
     if (pendingCloudSaveTimerRef.current) {
@@ -886,11 +1100,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else {
         setLastCloudSyncTime(new Date());
         setCloudSyncStatus('synced');
+        setCloudSyncError(null);
       }
       return true;
     }
 
     setCloudSyncStatus('error');
+    setCloudSyncError(
+      "Échec de synchronisation avec Firebase Cloud. Vérifiez votre connexion ou votre profil d'accès."
+    );
     if (
       stateRef.current.isAuthenticated &&
       auth.currentUser &&
@@ -975,6 +1193,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!isInitialCloudLoadDone.current) return;
 
     if (!state.isAuthenticated || !auth.currentUser) {
+      if (state.isAuthenticated && sharedChanged) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(
+          "Mode local uniquement : aucune session Firebase Cloud active pour ce compte."
+        );
+      }
       return;
     }
 
@@ -1693,6 +1917,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     void revokeServerSession();
+    cloudSalesByIdRef.current.clear();
+    deletedSaleIdsRef.current.clear();
+    masterUpdatedAtRef.current = null;
+    setCloudSyncError(null);
     setLogoutReason(
       typeof reasonMessage === 'string' && reasonMessage.trim().length > 0 ? reasonMessage : null
     );
@@ -3284,6 +3512,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localMutationSeqRef.current += 1;
     markLocalDataModified();
 
+    deletedSaleIdsRef.current.delete(newSale.id);
+    cloudSalesByIdRef.current.set(newSale.id, newSale);
+
     setState((prev) => {
       // Update customer balance if due
       const updatedContacts = prev.contacts.map((c) => {
@@ -3338,6 +3569,20 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         products: updatedProducts,
       };
     });
+
+    if (auth.currentUser && navigator.onLine) {
+      void saveSaleDocToFirestore(newSale, newSale.businessId, newSale.locationId).then((res) => {
+        if (!res.ok && res.error) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(res.error);
+        }
+      });
+    } else if (!auth.currentUser) {
+      setCloudSyncStatus('error');
+      setCloudSyncError(
+        "Vente enregistrée localement uniquement : session Firebase Cloud absente pour cet utilisateur."
+      );
+    }
   };
 
   const bulkImportSales: ERPContextType['bulkImportSales'] = (documents, options) => {
@@ -3599,6 +3844,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (created > 0) {
+      const importedSales = nextSales.slice(0, created);
+      importedSales.forEach((s) => {
+        deletedSaleIdsRef.current.delete(s.id);
+        cloudSalesByIdRef.current.set(s.id, s);
+      });
       setState((prev) => ({
         ...prev,
         contacts: nextContacts,
@@ -3606,6 +3856,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         sales: nextSales,
         stockAdjustments: nextAdjustments,
       }));
+      if (auth.currentUser && navigator.onLine) {
+        void saveMultipleSaleDocsToFirestore(importedSales, bizId).then((res) => {
+          if (!res.ok && res.error) {
+            setCloudSyncStatus('error');
+            setCloudSyncError(res.error);
+          }
+        });
+      }
     }
 
     return {
@@ -3622,6 +3880,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateSale = (updatedSale: Sale) => {
     if (!hasPermission('manage_sales')) return;
+    cloudSalesByIdRef.current.set(updatedSale.id, updatedSale);
     setState((prev) => {
       const oldSale = prev.sales.find((s) => s.id === updatedSale.id);
       if (!oldSale) return prev;
@@ -3701,6 +3960,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         products: updatedProducts,
       };
     });
+    if (auth.currentUser && navigator.onLine) {
+      void saveSaleDocToFirestore(updatedSale, updatedSale.businessId, updatedSale.locationId);
+    }
   };
 
   const deleteSale = (saleId: string) => {
@@ -3710,6 +3972,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ) {
       return;
     }
+    deletedSaleIdsRef.current.add(saleId);
+    cloudSalesByIdRef.current.delete(saleId);
     queueCloudEntityDeletions([{ collection: 'sales', id: saleId }]);
     setState((prev) => {
       const sale = prev.sales.find((s) => s.id === saleId);
@@ -3821,6 +4085,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const updatedSales = prev.sales.map((s) =>
         s.id === saleId ? { ...s, status, paymentStatus } : s
       );
+      const changedSale = updatedSales.find((s) => s.id === saleId);
+      if (changedSale) {
+        cloudSalesByIdRef.current.set(changedSale.id, changedSale);
+        if (auth.currentUser && navigator.onLine) {
+          void saveSaleDocToFirestore(changedSale, changedSale.businessId, changedSale.locationId);
+        }
+      }
 
       return {
         ...prev,
@@ -4588,6 +4859,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         hasPermission,
 
         cloudSyncStatus,
+        cloudSyncError,
         lastCloudSyncTime,
         forceCloudSync,
         isFirebaseAdmin,

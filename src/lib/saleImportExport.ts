@@ -237,8 +237,12 @@ export function filterSalesList(
       return false;
     }
 
-    if (options.statusFilter && options.statusFilter !== 'all' && sale.status !== options.statusFilter) {
-      return false;
+    if (options.statusFilter && options.statusFilter !== 'all') {
+      if (options.statusFilter === 'quotation') {
+        if (sale.status !== 'quotation' && sale.status !== 'draft') return false;
+      } else if (sale.status !== options.statusFilter) {
+        return false;
+      }
     }
 
     if (options.startDate && sale.saleDate < options.startDate) {
@@ -346,7 +350,7 @@ export function buildSaleExportPreview(
     const payStatusLabel = getPaymentStatusLabelFr(sale.paymentStatus);
     const payMethodLabel = getPaymentMethodLabelFr(sale.paymentMethod);
 
-    if (sale.status === 'quotation') quotationCount++;
+    if (sale.status === 'quotation' || sale.status === 'draft') quotationCount++;
     else if (sale.status === 'final') finalCount++;
 
     totalAmount += Number(sale.totalAmount) || 0;

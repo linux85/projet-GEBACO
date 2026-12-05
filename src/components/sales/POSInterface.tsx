@@ -23,6 +23,7 @@ import {
   Package,
   Layers,
   Filter,
+  AlertTriangle,
 } from 'lucide-react';
 
 export const POSInterface: React.FC = () => {
@@ -31,6 +32,9 @@ export const POSInterface: React.FC = () => {
     currentBusiness,
     currentLocation,
     currentUser,
+    isFirebaseAdmin,
+    cloudSyncStatus,
+    cloudSyncError,
     recordSale,
     addContact,
     setLocationId,
@@ -73,15 +77,28 @@ export const POSInterface: React.FC = () => {
   // Mobile (< md) switcher between product catalog and active cart
   const [mobileView, setMobileView] = useState<'catalog' | 'cart'>('catalog');
 
-  const businessLocations = (state.locations || []).filter(
+  const allBusinessLocations = (state.locations || []).filter(
     (l) => l.businessId === currentBusiness.id
   );
 
-  const activeLocationId = state.currentLocationId === 'all'
-    ? businessLocations[0]?.id || state.locations[0]?.id
-    : state.currentLocationId;
+  const hasAllLocationsAccess =
+    isFirebaseAdmin ||
+    !currentUser?.locationIds ||
+    currentUser.locationIds.length === 0 ||
+    currentUser.locationIds.includes('all');
 
-  const currentPosLocation = businessLocations.find((l) => l.id === activeLocationId) || businessLocations[0];
+  const businessLocations = hasAllLocationsAccess
+    ? allBusinessLocations
+    : allBusinessLocations.filter((l) => currentUser.locationIds.includes(l.id));
+
+  const activeLocationId =
+    state.currentLocationId !== 'all' &&
+    businessLocations.some((l) => l.id === state.currentLocationId)
+      ? state.currentLocationId
+      : businessLocations[0]?.id || state.locations[0]?.id;
+
+  const currentPosLocation =
+    businessLocations.find((l) => l.id === activeLocationId) || businessLocations[0];
 
   // Helper to compute stock of a product in a given store
   const getProductStockInStore = (prd: Product, locId?: string): number => {
@@ -638,6 +655,12 @@ export const POSInterface: React.FC = () => {
       >
         {/* Customer & Status Header */}
         <div className="p-3 bg-slate-950 border-b border-slate-800 space-y-2 shrink-0">
+          {cloudSyncStatus === 'error' && cloudSyncError && (
+            <div className="bg-amber-950/70 border border-amber-700/80 text-amber-200 px-2.5 py-2 rounded-lg text-[11px] flex items-start space-x-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>{cloudSyncError}</span>
+            </div>
+          )}
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">
               Client & Vente

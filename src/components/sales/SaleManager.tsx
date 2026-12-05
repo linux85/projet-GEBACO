@@ -33,6 +33,8 @@ export const SaleManager: React.FC = () => {
     currentUser,
     hasPermission,
     isFirebaseAdmin,
+    cloudSyncStatus,
+    cloudSyncError,
     updateSaleStatus,
     updateSale,
     deleteSale,
@@ -571,6 +573,13 @@ export const SaleManager: React.FC = () => {
             </div>
           </div>
 
+          {cloudSyncStatus === 'error' && cloudSyncError && (
+            <div className="bg-amber-950/60 border border-amber-700/70 text-amber-200 px-4 py-3 rounded-xl flex items-center space-x-2.5 text-xs">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="font-semibold">{cloudSyncError}</span>
+            </div>
+          )}
+
           {feedbackBanner && (
             <div className="bg-emerald-950/60 border border-emerald-700/70 text-emerald-200 px-4 py-3 rounded-xl flex items-center justify-between gap-3 text-xs">
               <div className="flex items-center space-x-2">
@@ -860,10 +869,12 @@ export const SaleManager: React.FC = () => {
                         className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase ${
                           s.status === 'final'
                             ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
+                            : s.status === 'draft'
+                            ? 'bg-slate-800 text-amber-200 border border-slate-700'
                             : 'bg-amber-950 text-amber-300 border border-amber-800'
                         }`}
                       >
-                        {s.status === 'final' ? 'Définitive' : 'Devis'}
+                        {s.status === 'final' ? 'Définitive' : s.status === 'draft' ? 'Provisoire' : 'Devis'}
                       </span>
                     </td>
 
@@ -882,7 +893,7 @@ export const SaleManager: React.FC = () => {
                     </td>
 
                     <td className="p-3 text-right space-x-1 whitespace-nowrap">
-                      {s.status === 'quotation' && canManageSales && (
+                      {(s.status === 'quotation' || s.status === 'draft') && canManageSales && (
                         <button
                           onClick={() => updateSaleStatus(s.id, 'final', 'paid')}
                           className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[11px] font-bold shadow-sm"
