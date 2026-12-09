@@ -43,7 +43,7 @@ import {
   getQueuedCloudEntityDeletions,
   removeQueuedCloudEntityDeletions,
 } from './storage';
-import { Sale } from '../types';
+import { Sale, Purchase } from '../types';
 
 // Initialize Firebase App
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
@@ -721,15 +721,22 @@ export async function loadERPStateFromCloudDetailed(
         if (parsed) {
           const masterUpdatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : undefined;
 
-          // Root Admin: reconcile any newer sales/contacts saved in isolated tenant docs (`erp_state/{bizId}`)
+          // Root Admin: reconcile any newer sales/purchases/contacts saved in isolated tenant docs (`erp_state/{bizId}`)
           if (isRoot && Array.isArray(parsed.businesses) && parsed.businesses.length > 0) {
             const masterMs = masterUpdatedAt ? Date.parse(masterUpdatedAt) : 0;
+            const queuedDeletions = getQueuedCloudEntityDeletions();
             const queuedDeletedSaleIds = new Set(
-              getQueuedCloudEntityDeletions()
+              queuedDeletions
                 .filter((d) => d.collection === 'sales')
                 .map((d) => d.id)
             );
+            const queuedDeletedPurchaseIds = new Set(
+              queuedDeletions
+                .filter((d) => d.collection === 'purchases')
+                .map((d) => d.id)
+            );
             const existingSaleIds = new Set((parsed.sales || []).map((s) => s.id));
+            const existingPurchaseIds = new Set((parsed.purchases || []).map((p) => p.id));
             const existingContactIds = new Set((parsed.contacts || []).map((c) => c.id));
             const existingLogIds = new Set((parsed.registerLogs || []).map((r) => r.id));
 
@@ -752,6 +759,12 @@ export async function loadERPStateFromCloudDetailed(
                   if (s?.id && !existingSaleIds.has(s.id) && !queuedDeletedSaleIds.has(s.id)) {
                     parsed.sales = [s, ...(parsed.sales || [])];
                     existingSaleIds.add(s.id);
+                  }
+                }
+                for (const p of tenantParsed.purchases || []) {
+                  if (p?.id && !existingPurchaseIds.has(p.id) && !queuedDeletedPurchaseIds.has(p.id)) {
+                    parsed.purchases = [p, ...(parsed.purchases || [])];
+                    existingPurchaseIds.add(p.id);
                   }
                 }
                 for (const c of tenantParsed.contacts || []) {
@@ -1108,6 +1121,248 @@ export function subscribeToSalesCloud(options: {
     (error) => {
       if (auth.currentUser) {
         handleFirestoreError(error, OperationType.LIST, 'sales');
+      }
+      options.onError?.(error);
+    }
+  );
+
+  return unsubscribe;
+}
+
+export function sanitizePurchaseForFirestore(
+  p: Purchase,
+  fallbackBusinessId = 'biz-1',
+  fallbackLocationId = 'loc-1'
+): Record<string, any> {
+  const cleanItems = Array.isArray(p.items)
+    ? p.items.slice(0, 500).map((it) =>
+        stripUndefinedFields({
+          productId: sanitizeIdOrFallback(it.productId, 'prd-1'),
+          variationId: sanitizeOptId(it.variationId),
+          productName: String(it.productName || 'Article').slice(0, 250),
+          unitPrice: safeNonNegNum(it.unitPrice),
+          quantity: safeNonNegNum(it.quantity, 1),
+          subtotal: safeNonNegNum(it.subtotal),
+        })
+      )
+    : [];
+
+  const status =
+    p.status === 'received' || p.status === 'pending' || p.status === 'ordered'
+      ? p.status
+      : 'received';
+  const paymentStatus =
+    p.paymentStatus === 'paid' || p.paymentStatus === 'due' || p.paymentStatus === 'partial'
+      ? p.paymentStatus
+      : 'paid';
+  const defaultDate = new Date().toISOString().split('T')[0];
+
+  return stripUndefinedFields(
+    pickAllowedFields(
+      {
+        id: sanitizeIdOrFallback(p.id, `pur-${Date.now()}`),
+        businessId: sanitizeIdOrFallback(p.businessId, fallbackBusinessId),
+        locationId: sanitizeIdOrFallback(p.locationId, fallbackLocationId),
+        supplierId: sanitizeIdOrFallback(p.supplierId, 'cnt-2'),
+        referenceNo: String(p.referenceNo || p.id || 'ACH').slice(0, 128),
+        purchaseDate: String(p.purchaseDate || defaultDate).slice(0, 64),
+        paymentDueDate: String(p.paymentDueDate || p.purchaseDate || defaultDate).slice(0, 64),
+        status,
+        paymentStatus,
+        items: cleanItems,
+        discountAmount: safeNonNegNum(p.discountAmount),
+        taxAmount: safeNonNegNum(p.taxAmount),
+        totalAmount: safeNonNegNum(p.totalAmount),
+        paidAmount: safeNonNegNum(p.paidAmount),
+        dueAmount: safeNonNegNum(p.dueAmount),
+        notes: p.notes !== undefined && p.notes !== null ? String(p.notes).slice(0, 2000) : undefined,
+      },
+      [
+        'id',
+        'businessId',
+        'locationId',
+        'supplierId',
+        'referenceNo',
+        'purchaseDate',
+        'paymentDueDate',
+        'status',
+        'paymentStatus',
+        'items',
+        'discountAmount',
+        'taxAmount',
+        'totalAmount',
+        'paidAmount',
+        'dueAmount',
+        'notes',
+      ]
+    )
+  );
+}
+
+/**
+ * Persist a single purchase directly to Firestore `/purchases/{purchaseId}` so it syncs
+ * immediately across authorized users and administrators.
+ */
+export async function savePurchaseDocToFirestore(
+  purchase: Purchase,
+  fallbackBusinessId?: string,
+  fallbackLocationId?: string
+): Promise<{ ok: boolean; error?: string }> {
+  const purchaseId = typeof purchase?.id === 'string' ? purchase.id.trim() : '';
+  if (!VALID_ID_REGEX.test(purchaseId)) {
+    return { ok: false, error: "Identifiant d'achat invalide." };
+  }
+  try {
+    await auth.authStateReady().catch(() => {});
+    if (!auth.currentUser) {
+      return { ok: false, error: 'Authentification Firebase requise.' };
+    }
+    const isRoot = isCurrentFirebaseRootAdmin();
+    let effectiveBizId = fallbackBusinessId || purchase.businessId || 'biz-1';
+    if (!isRoot) {
+      const accessProfile = await fetchCurrentUserAccessProfile();
+      if (!accessProfile || !accessProfile.isActive) {
+        return {
+          ok: false,
+          error: "Profil d'accès Firestore (/user_access) introuvable ou inactif.",
+        };
+      }
+      effectiveBizId = accessProfile.businessId || effectiveBizId;
+    }
+
+    const cleanPurchase = sanitizePurchaseForFirestore(
+      { ...purchase, businessId: isRoot ? purchase.businessId || effectiveBizId : effectiveBizId },
+      effectiveBizId,
+      fallbackLocationId || purchase.locationId || 'loc-1'
+    );
+    await setDoc(doc(db, 'purchases', purchaseId), cleanPurchase);
+    return { ok: true };
+  } catch (err: any) {
+    if (auth.currentUser) {
+      handleFirestoreError(err, OperationType.WRITE, `purchases/${purchaseId}`);
+    }
+    return { ok: false, error: err?.message || 'Échec sauvegarde /purchases' };
+  }
+}
+
+/**
+ * Batch-persist imported purchases directly to Firestore `/purchases`
+ */
+export async function saveMultiplePurchaseDocsToFirestore(
+  purchases: Purchase[],
+  fallbackBusinessId?: string,
+  fallbackLocationId?: string
+): Promise<{ ok: boolean; error?: string }> {
+  const validPurchases = (purchases || []).filter((p) => p?.id && VALID_ID_REGEX.test(p.id));
+  if (validPurchases.length === 0) return { ok: true };
+  try {
+    await auth.authStateReady().catch(() => {});
+    if (!auth.currentUser) {
+      return { ok: false, error: 'Authentification Firebase requise.' };
+    }
+    const isRoot = isCurrentFirebaseRootAdmin();
+    let forcedBizId: string | undefined;
+    if (!isRoot) {
+      const accessProfile = await fetchCurrentUserAccessProfile();
+      if (!accessProfile || !accessProfile.isActive) {
+        return { ok: false, error: "Profil d'accès Firestore introuvable ou inactif." };
+      }
+      forcedBizId = accessProfile.businessId;
+    }
+
+    const batchSize = 400;
+    for (let i = 0; i < validPurchases.length; i += batchSize) {
+      const batch = writeBatch(db);
+      const chunk = validPurchases.slice(i, i + batchSize);
+      for (const p of chunk) {
+        const effBiz = forcedBizId || p.businessId || fallbackBusinessId || 'biz-1';
+        const cleanPurchase = sanitizePurchaseForFirestore(
+          { ...p, businessId: effBiz },
+          effBiz,
+          fallbackLocationId || p.locationId || 'loc-1'
+        );
+        batch.set(doc(db, 'purchases', p.id), cleanPurchase);
+      }
+      await batch.commit();
+    }
+    return { ok: true };
+  } catch (err: any) {
+    if (auth.currentUser) {
+      handleFirestoreError(err, OperationType.WRITE, 'purchases');
+    }
+    return { ok: false, error: err?.message || 'Échec import /purchases' };
+  }
+}
+
+export interface PurchasesCloudSnapshotUpdate {
+  purchases: Purchase[];
+  removedIds: string[];
+  isInitial: boolean;
+}
+
+/**
+ * Real-time subscription to `/purchases` collection scoped by role, tenant `businessId`, and `locationIds`
+ * so purchases & stock supplies created by any user appear immediately in Achats & Approvisionnements.
+ */
+export function subscribeToPurchasesCloud(options: {
+  onUpdate: (update: PurchasesCloudSnapshotUpdate) => void;
+  onError?: (err: any) => void;
+  businessId?: string;
+  locationIds?: string[];
+  canReadPurchases?: boolean;
+}): () => void {
+  if (!auth.currentUser) return () => {};
+
+  const isRoot = isCurrentFirebaseRootAdmin();
+  if (!isRoot && (!options.canReadPurchases || !options.businessId)) {
+    return () => {};
+  }
+
+  let purchasesQuery;
+  if (isRoot) {
+    purchasesQuery = query(collection(db, 'purchases'), limit(500));
+  } else {
+    const constraints: QueryConstraint[] = [
+      where('businessId', '==', options.businessId!),
+    ];
+    const restrictedLocs =
+      Array.isArray(options.locationIds) &&
+      options.locationIds.length > 0 &&
+      !options.locationIds.includes('all')
+        ? options.locationIds.slice(0, 10)
+        : null;
+    if (restrictedLocs && restrictedLocs.length === 1) {
+      constraints.push(where('locationId', '==', restrictedLocs[0]));
+    } else if (restrictedLocs && restrictedLocs.length > 1) {
+      constraints.push(where('locationId', 'in', restrictedLocs));
+    }
+    constraints.push(limit(500));
+    purchasesQuery = query(collection(db, 'purchases'), ...constraints);
+  }
+
+  let isFirstSnapshot = true;
+
+  const unsubscribe = onSnapshot(
+    purchasesQuery,
+    (snapshot) => {
+      if (snapshot.metadata.hasPendingWrites) return;
+      const purchases: Purchase[] = snapshot.docs
+        .map((d) => d.data() as Purchase)
+        .filter((p) => Boolean(p && typeof p.id === 'string' && typeof p.businessId === 'string'));
+      const removedIds = isFirstSnapshot
+        ? []
+        : snapshot
+            .docChanges()
+            .filter((change) => change.type === 'removed')
+            .map((change) => change.doc.id);
+
+      const wasInitial = isFirstSnapshot;
+      isFirstSnapshot = false;
+      options.onUpdate({ purchases, removedIds, isInitial: wasInitial });
+    },
+    (error) => {
+      if (auth.currentUser) {
+        handleFirestoreError(error, OperationType.LIST, 'purchases');
       }
       options.onError?.(error);
     }

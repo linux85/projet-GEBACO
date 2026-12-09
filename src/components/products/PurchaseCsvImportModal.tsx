@@ -79,7 +79,7 @@ export const PurchaseCsvImportModal: React.FC<PurchaseCsvImportModalProps> = ({
   onClose,
   onSuccess,
 }) => {
-  const { state, currentBusiness, bulkImportPurchases } = useERP();
+  const { state, currentBusiness, currentUser, isFirebaseAdmin, bulkImportPurchases } = useERP();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [currentStep, setCurrentStep] = useState<ImportStep>('upload');
@@ -89,13 +89,29 @@ export const PurchaseCsvImportModal: React.FC<PurchaseCsvImportModalProps> = ({
   const [fieldMapping, setFieldMapping] = useState<PurchaseImportFieldMapping>(EMPTY_MAPPING);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  const businessLocations = useMemo(
-    () => state.locations.filter((l) => l.businessId === currentBusiness.id),
-    [state.locations, currentBusiness.id]
-  );
+  const allowedLocationIds = useMemo(() => {
+    if (isFirebaseAdmin) return undefined;
+    if (
+      Array.isArray(currentUser?.locationIds) &&
+      currentUser.locationIds.length > 0 &&
+      !currentUser.locationIds.includes('all')
+    ) {
+      return currentUser.locationIds;
+    }
+    return undefined;
+  }, [isFirebaseAdmin, currentUser]);
+
+  const businessLocations = useMemo(() => {
+    const bizLocs = state.locations.filter((l) => l.businessId === currentBusiness.id);
+    if (!allowedLocationIds) return bizLocs;
+    const set = new Set(allowedLocationIds);
+    return bizLocs.filter((l) => set.has(l.id));
+  }, [state.locations, currentBusiness.id, allowedLocationIds]);
 
   const [defaultLocationId, setDefaultLocationId] = useState<string>(
-    state.currentLocationId !== 'all' && state.currentLocationId
+    state.currentLocationId !== 'all' &&
+      state.currentLocationId &&
+      businessLocations.some((l) => l.id === state.currentLocationId)
       ? state.currentLocationId
       : businessLocations[0]?.id || ''
   );
@@ -436,7 +452,8 @@ export const PurchaseCsvImportModal: React.FC<PurchaseCsvImportModalProps> = ({
                   <select
                     value={defaultLocationId}
                     onChange={(e) => setDefaultLocationId(e.target.value)}
-                    className="w-full bg-slate-900 border border-slate-700 text-white rounded-xl p-2 font-semibold"
+                    disabled={Boolean(allowedLocationIds && businessLocations.length <= 1)}
+                    className="w-full bg-slate-900 border border-slate-700 text-white rounded-xl p-2 font-semibold disabled:opacity-75"
                   >
                     {businessLocations.map((loc) => (
                       <option key={loc.id} value={loc.id}>

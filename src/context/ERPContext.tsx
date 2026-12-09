@@ -24,6 +24,10 @@ import {
   saveMultipleSaleDocsToFirestore,
   subscribeToSalesCloud,
   SalesCloudSnapshotUpdate,
+  savePurchaseDocToFirestore,
+  saveMultiplePurchaseDocsToFirestore,
+  subscribeToPurchasesCloud,
+  PurchasesCloudSnapshotUpdate,
   syncUserAccessDirectory,
   fetchCurrentUserAccessProfile,
   CloudUserAccessProfile,
@@ -327,6 +331,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const cloudSnapshotUnsubRef = useRef<(() => void) | null>(null);
   const cloudSalesByIdRef = useRef<Map<string, Sale>>(new Map());
   const deletedSaleIdsRef = useRef<Set<string>>(new Set());
+  const cloudPurchasesByIdRef = useRef<Map<string, Purchase>>(new Map());
+  const deletedPurchaseIdsRef = useRef<Set<string>>(new Set());
   const isInitialCloudLoadDone = useRef(false);
   const isSyncingFromCloud = useRef(false);
   const suppressMutationTrackingRef = useRef(false);
@@ -527,6 +533,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     let unsubscribeSnapshot: (() => void) | null = null;
     let unsubscribeSalesSnapshot: (() => void) | null = null;
+    let unsubscribePurchasesSnapshot: (() => void) | null = null;
     let cancelled = false;
 
     // Reset initial cloud-load gate whenever Firebase auth user changes so login never races ahead and overwrites cloud
@@ -536,6 +543,16 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const blocked = new Set<string>(deletedSaleIdsRef.current);
       for (const q of getQueuedCloudEntityDeletions()) {
         if (q.collection === 'sales') {
+          blocked.add(q.id);
+        }
+      }
+      return blocked;
+    };
+
+    const getBlockedDeletedPurchaseIds = (): Set<string> => {
+      const blocked = new Set<string>(deletedPurchaseIdsRef.current);
+      for (const q of getQueuedCloudEntityDeletions()) {
+        if (q.collection === 'purchases') {
           blocked.add(q.id);
         }
       }
@@ -590,6 +607,60 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           (b.saleDate || '').localeCompare(a.saleDate || '')
         );
         const next = normalizeERPState({ ...prev, sales: mergedSales });
+        saveERPState(next);
+        lastSavedSharedJsonRef.current = JSON.stringify(extractSharedERPData(next));
+        return next;
+      });
+    };
+
+    const mergeLiveCloudPurchasesIntoState = (update: PurchasesCloudSnapshotUpdate) => {
+      const blockedDeleted = getBlockedDeletedPurchaseIds();
+      const canApplyRemovals = !hasUnsyncedLocalMutations();
+      const removedSet = new Set<string>();
+
+      for (const removedId of update.removedIds || []) {
+        if (canApplyRemovals && cloudPurchasesByIdRef.current.has(removedId)) {
+          removedSet.add(removedId);
+          cloudPurchasesByIdRef.current.delete(removedId);
+        }
+      }
+
+      for (const p of update.purchases || []) {
+        if (p?.id && !blockedDeleted.has(p.id)) {
+          cloudPurchasesByIdRef.current.set(p.id, p);
+        }
+      }
+
+      if (cloudPurchasesByIdRef.current.size === 0 && removedSet.size === 0) return;
+
+      suppressMutationTrackingRef.current = true;
+      setState((prev) => {
+        const nextMap = new Map<string, Purchase>();
+        for (const existing of prev.purchases || []) {
+          if (existing?.id && !removedSet.has(existing.id) && !blockedDeleted.has(existing.id)) {
+            nextMap.set(existing.id, existing);
+          }
+        }
+        let changed = removedSet.size > 0 && nextMap.size !== (prev.purchases || []).length;
+        for (const [id, cloudPurchase] of cloudPurchasesByIdRef.current.entries()) {
+          if (blockedDeleted.has(id)) continue;
+          const prevPurchase = nextMap.get(id);
+          if (!prevPurchase) {
+            nextMap.set(id, cloudPurchase);
+            changed = true;
+          } else if (JSON.stringify(prevPurchase) !== JSON.stringify(cloudPurchase)) {
+            nextMap.set(id, cloudPurchase);
+            changed = true;
+          }
+        }
+        if (!changed) {
+          suppressMutationTrackingRef.current = false;
+          return prev;
+        }
+        const mergedPurchases = Array.from(nextMap.values()).sort((a, b) =>
+          (b.purchaseDate || '').localeCompare(a.purchaseDate || '')
+        );
+        const next = normalizeERPState({ ...prev, purchases: mergedPurchases });
         saveERPState(next);
         lastSavedSharedJsonRef.current = JSON.stringify(extractSharedERPData(next));
         return next;
@@ -716,7 +787,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             validBizId
           );
 
-          // Preserve live /sales records fetched via subscribeToSalesCloud so erp_state never hides them
+          // Preserve live /sales and /purchases records fetched via real-time listeners so erp_state never hides them
           const blockedDeleted = getBlockedDeletedSaleIds();
           const salesById = new Map<string, Sale>();
           for (const s of cloudData.sales || []) {
@@ -733,11 +804,28 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             (b.saleDate || '').localeCompare(a.saleDate || '')
           );
 
+          const blockedDeletedPurchases = getBlockedDeletedPurchaseIds();
+          const purchasesById = new Map<string, Purchase>();
+          for (const p of cloudData.purchases || []) {
+            if (p?.id && !blockedDeletedPurchases.has(p.id)) {
+              purchasesById.set(p.id, p);
+            }
+          }
+          for (const [id, livePurchase] of cloudPurchasesByIdRef.current.entries()) {
+            if (!blockedDeletedPurchases.has(id) && !purchasesById.has(id)) {
+              purchasesById.set(id, livePurchase);
+            }
+          }
+          const combinedPurchases = Array.from(purchasesById.values()).sort((a, b) =>
+            (b.purchaseDate || '').localeCompare(a.purchaseDate || '')
+          );
+
           const merged = normalizeERPState(
             {
               ...prev,
               ...cloudData,
               sales: combinedSales,
+              purchases: combinedPurchases,
               roles: syncedRoles,
               users: syncedUsers,
             },
@@ -962,6 +1050,24 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           mergeLiveCloudSalesIntoState(salesUpdate);
         },
       });
+
+      // Real-time listener on /purchases collection so purchases & stock supplies created by any user sync immediately
+      const canReadPurchasesCollection =
+        isRootAccount ||
+        Boolean(
+          activeAccessProfile?.isActive &&
+            activeAccessProfile.permissions.some(
+              (p) => p === 'view_purchases' || p === 'manage_purchases'
+            )
+        );
+      unsubscribePurchasesSnapshot = subscribeToPurchasesCloud({
+        businessId: resolvedBizId,
+        locationIds: activeAccessProfile?.locationIds,
+        canReadPurchases: canReadPurchasesCollection,
+        onUpdate: (purchasesUpdate) => {
+          mergeLiveCloudPurchasesIntoState(purchasesUpdate);
+        },
+      });
     }
 
     initCloudSync();
@@ -977,10 +1083,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (unsubscribeSalesSnapshot) {
         unsubscribeSalesSnapshot();
       }
+      if (unsubscribePurchasesSnapshot) {
+        unsubscribePurchasesSnapshot();
+      }
     };
   }, [firebaseAuthUid]);
 
-  // Root Admin: listen to active tenant `erp_state/{currentBusinessId}` so sales saved by users on tenant docs merge seamlessly
+  // Root Admin: listen to active tenant `erp_state/{currentBusinessId}` so sales/purchases saved by users on tenant docs merge seamlessly
   useEffect(() => {
     if (!firebaseAuthUid || !auth.currentUser || !state.isAuthenticated || !state.currentBusinessId) {
       return;
@@ -1009,30 +1118,40 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         if (hasUnsyncedLocalMutations()) return;
 
-        const blockedDeleted = new Set<string>(deletedSaleIdsRef.current);
+        const blockedDeletedSales = new Set<string>(deletedSaleIdsRef.current);
+        const blockedDeletedPurchases = new Set<string>(deletedPurchaseIdsRef.current);
         for (const q of getQueuedCloudEntityDeletions()) {
-          if (q.collection === 'sales') blockedDeleted.add(q.id);
+          if (q.collection === 'sales') blockedDeletedSales.add(q.id);
+          if (q.collection === 'purchases') blockedDeletedPurchases.add(q.id);
         }
 
         suppressMutationTrackingRef.current = true;
         setState((prev) => {
           const existingSaleIds = new Set((prev.sales || []).map((s) => s.id));
           const newSales = (tenantData.sales || []).filter(
-            (s) => s?.id && !existingSaleIds.has(s.id) && !blockedDeleted.has(s.id)
+            (s) => s?.id && !existingSaleIds.has(s.id) && !blockedDeletedSales.has(s.id)
+          );
+          const existingPurchaseIds = new Set((prev.purchases || []).map((p) => p.id));
+          const newPurchases = (tenantData.purchases || []).filter(
+            (p) => p?.id && !existingPurchaseIds.has(p.id) && !blockedDeletedPurchases.has(p.id)
           );
           const existingContactIds = new Set((prev.contacts || []).map((c) => c.id));
           const newContacts = (tenantData.contacts || []).filter(
             (c) => c?.id && !existingContactIds.has(c.id)
           );
-          if (newSales.length === 0 && newContacts.length === 0) {
+          if (newSales.length === 0 && newPurchases.length === 0 && newContacts.length === 0) {
             suppressMutationTrackingRef.current = false;
             return prev;
           }
           newSales.forEach((s) => cloudSalesByIdRef.current.set(s.id, s));
+          newPurchases.forEach((p) => cloudPurchasesByIdRef.current.set(p.id, p));
           const next = normalizeERPState({
             ...prev,
             sales: [...newSales, ...(prev.sales || [])].sort((a, b) =>
               (b.saleDate || '').localeCompare(a.saleDate || '')
+            ),
+            purchases: [...newPurchases, ...(prev.purchases || [])].sort((a, b) =>
+              (b.purchaseDate || '').localeCompare(a.purchaseDate || '')
             ),
             contacts: [...(prev.contacts || []), ...newContacts],
           });
@@ -1919,6 +2038,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     void revokeServerSession();
     cloudSalesByIdRef.current.clear();
     deletedSaleIdsRef.current.clear();
+    cloudPurchasesByIdRef.current.clear();
+    deletedPurchaseIdsRef.current.clear();
     masterUpdatedAtRef.current = null;
     setCloudSyncError(null);
     setLogoutReason(
@@ -3061,8 +3182,18 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const recordPurchase = (purchase: Omit<Purchase, 'id'>) => {
     if (!hasPermission('manage_purchases')) return;
-    const newPurchase: Purchase = { ...purchase, id: `pur-${Date.now()}` };
-    
+    const newPurchase: Purchase = {
+      ...purchase,
+      id: `pur-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    };
+
+    hasUserMutatedRef.current = true;
+    localMutationSeqRef.current += 1;
+    markLocalDataModified();
+
+    deletedPurchaseIdsRef.current.delete(newPurchase.id);
+    cloudPurchasesByIdRef.current.set(newPurchase.id, newPurchase);
+
     // Update supplier balance if due
     setState((prev) => {
       const updatedContacts = prev.contacts.map((c) => {
@@ -3098,10 +3229,29 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         products: updatedProducts,
       };
     });
+
+    if (auth.currentUser && navigator.onLine) {
+      void savePurchaseDocToFirestore(
+        newPurchase,
+        newPurchase.businessId,
+        newPurchase.locationId
+      ).then((res) => {
+        if (!res.ok && res.error) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(res.error);
+        }
+      });
+    } else if (!auth.currentUser) {
+      setCloudSyncStatus('error');
+      setCloudSyncError(
+        "Achat enregistré localement uniquement : session Firebase Cloud absente pour cet utilisateur."
+      );
+    }
   };
 
   const updatePurchase = (updatedPurchase: Purchase) => {
     if (!hasPermission('manage_purchases')) return;
+    cloudPurchasesByIdRef.current.set(updatedPurchase.id, updatedPurchase);
     setState((prev) => {
       const oldPurchase = prev.purchases.find((p) => p.id === updatedPurchase.id);
       if (!oldPurchase) return prev;
@@ -3168,10 +3318,24 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         products: updatedProducts,
       };
     });
+    if (auth.currentUser && navigator.onLine) {
+      void savePurchaseDocToFirestore(
+        updatedPurchase,
+        updatedPurchase.businessId,
+        updatedPurchase.locationId
+      ).then((res) => {
+        if (!res.ok && res.error) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(res.error);
+        }
+      });
+    }
   };
 
   const deletePurchase = (purchaseId: string) => {
     if (!hasPermission('manage_purchases')) return;
+    deletedPurchaseIdsRef.current.add(purchaseId);
+    cloudPurchasesByIdRef.current.delete(purchaseId);
     queueCloudEntityDeletions([{ collection: 'purchases', id: purchaseId }]);
     setState((prev) => {
       const purchase = prev.purchases.find((p) => p.id === purchaseId);
@@ -3230,11 +3394,22 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     const snap = stateRef.current;
     const bizId = snap.currentBusinessId || currentBusiness.id;
+    const allowedLocIds =
+      !isFirebaseAdmin &&
+      Array.isArray(currentUser?.locationIds) &&
+      currentUser.locationIds.length > 0 &&
+      !currentUser.locationIds.includes('all')
+        ? new Set(currentUser.locationIds)
+        : null;
     const defaultProfitMargin = currentBusiness.defaultProfitMargin || 25;
     const defaultUnitId =
       snap.units.find((u) => u.businessId === bizId)?.id || snap.units[0]?.id || 'unit-pcs';
     const fallbackLocationId =
-      snap.locations.find((l) => l.businessId === bizId)?.id || 'loc-1';
+      (allowedLocIds
+        ? snap.locations.find((l) => l.businessId === bizId && allowedLocIds.has(l.id))?.id
+        : undefined) ||
+      snap.locations.find((l) => l.businessId === bizId)?.id ||
+      'loc-1';
 
     const nextContacts = snap.contacts.map((c) => ({ ...c }));
     const nextProducts = snap.products.map((p) => ({
@@ -3242,6 +3417,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       locationStock: { ...(p.locationStock || {}) },
     }));
     const nextPurchases = [...snap.purchases];
+    const syncedPurchases: Purchase[] = [];
 
     let created = 0;
     let updated = 0;
@@ -3333,7 +3509,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     orders.forEach((order, orderIdx) => {
       const validLocationId =
-        snap.locations.some((l) => l.businessId === bizId && l.id === order.locationId)
+        snap.locations.some(
+          (l) =>
+            l.businessId === bizId &&
+            l.id === order.locationId &&
+            (!allowedLocIds || allowedLocIds.has(l.id))
+        )
           ? order.locationId
           : fallbackLocationId;
 
@@ -3441,6 +3622,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
 
         nextPurchases[existingPurchaseIndex] = overwritten;
+        syncedPurchases.push(overwritten);
         updated++;
         itemsImported += resolvedItems.length;
         totalAmount += grandTotal;
@@ -3478,10 +3660,21 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       nextPurchases.unshift(newPurchase);
+      syncedPurchases.push(newPurchase);
       created++;
       itemsImported += resolvedItems.length;
       totalAmount += grandTotal;
     });
+
+    if (syncedPurchases.length > 0) {
+      hasUserMutatedRef.current = true;
+      localMutationSeqRef.current += 1;
+      markLocalDataModified();
+      syncedPurchases.forEach((p) => {
+        deletedPurchaseIdsRef.current.delete(p.id);
+        cloudPurchasesByIdRef.current.set(p.id, p);
+      });
+    }
 
     setState((prev) => ({
       ...prev,
@@ -3489,6 +3682,22 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       products: nextProducts,
       purchases: nextPurchases,
     }));
+
+    if (syncedPurchases.length > 0) {
+      if (auth.currentUser && navigator.onLine) {
+        void saveMultiplePurchaseDocsToFirestore(syncedPurchases, bizId).then((res) => {
+          if (!res.ok && res.error) {
+            setCloudSyncStatus('error');
+            setCloudSyncError(res.error);
+          }
+        });
+      } else if (!auth.currentUser) {
+        setCloudSyncStatus('error');
+        setCloudSyncError(
+          "Achats importés localement uniquement : session Firebase Cloud absente pour cet utilisateur."
+        );
+      }
+    }
 
     return {
       created,

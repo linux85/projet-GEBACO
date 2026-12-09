@@ -38,13 +38,36 @@ export const PurchaseManager: React.FC = () => {
   const {
     state,
     currentBusiness,
+    currentUser,
+    isFirebaseAdmin,
+    cloudSyncStatus,
+    cloudSyncError,
     hasPermission,
     recordPurchase,
     updatePurchase,
     deletePurchase,
   } = useERP();
 
-  const canManagePurchases = hasPermission('manage_purchases');
+  const canManagePurchases = isFirebaseAdmin || hasPermission('manage_purchases');
+
+  const allowedLocationIds = useMemo(() => {
+    if (isFirebaseAdmin) return undefined;
+    if (
+      Array.isArray(currentUser?.locationIds) &&
+      currentUser.locationIds.length > 0 &&
+      !currentUser.locationIds.includes('all')
+    ) {
+      return currentUser.locationIds;
+    }
+    return undefined;
+  }, [isFirebaseAdmin, currentUser]);
+
+  const authorizedLocations = useMemo(() => {
+    const bizLocs = state.locations.filter((l) => l.businessId === currentBusiness.id);
+    if (!allowedLocationIds) return bizLocs;
+    const set = new Set(allowedLocationIds);
+    return bizLocs.filter((l) => set.has(l.id));
+  }, [state.locations, currentBusiness.id, allowedLocationIds]);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [locationFilter, setLocationFilter] = useState<string>(
@@ -70,7 +93,41 @@ export const PurchaseManager: React.FC = () => {
   const locations = state.locations.filter((l) => l.businessId === currentBusiness.id);
 
   const [supplierId, setSupplierId] = useState(suppliers[0]?.id || '');
-  const [locationId, setLocationId] = useState(locations[0]?.id || '');
+  const [locationId, setLocationId] = useState(
+    state.currentLocationId !== 'all' &&
+      authorizedLocations.some((l) => l.id === state.currentLocationId)
+      ? state.currentLocationId
+      : authorizedLocations[0]?.id || ''
+  );
+
+  useEffect(() => {
+    if (allowedLocationIds && authorizedLocations.length === 1) {
+      setLocationFilter(authorizedLocations[0].id);
+    } else if (
+      allowedLocationIds &&
+      locationFilter !== 'all' &&
+      !allowedLocationIds.includes(locationFilter)
+    ) {
+      setLocationFilter('all');
+    }
+  }, [allowedLocationIds, authorizedLocations, locationFilter]);
+
+  useEffect(() => {
+    const preferredLocId =
+      state.currentLocationId !== 'all' &&
+      authorizedLocations.some((l) => l.id === state.currentLocationId)
+        ? state.currentLocationId
+        : authorizedLocations[0]?.id || '';
+    if (!locationId || !authorizedLocations.some((l) => l.id === locationId)) {
+      setLocationId(preferredLocId);
+    }
+  }, [authorizedLocations, locationId, state.currentLocationId]);
+
+  useEffect(() => {
+    if (suppliers.length > 0 && (!supplierId || !suppliers.some((s) => s.id === supplierId))) {
+      setSupplierId(suppliers[0].id);
+    }
+  }, [suppliers, supplierId]);
   const [purchaseDate, setPurchaseDate] = useState(
     new Date().toISOString().split('T')[0]
   );
@@ -247,8 +304,13 @@ export const PurchaseManager: React.FC = () => {
   };
 
   const businessPurchases = useMemo(
-    () => state.purchases.filter((p) => p.businessId === currentBusiness.id),
-    [state.purchases, currentBusiness.id]
+    () =>
+      state.purchases.filter((p) => {
+        if (p.businessId !== currentBusiness.id) return false;
+        if (allowedLocationIds && !allowedLocationIds.includes(p.locationId)) return false;
+        return true;
+      }),
+    [state.purchases, currentBusiness.id, allowedLocationIds]
   );
 
   const filteredPurchases = useMemo(() => {
@@ -489,16 +551,25 @@ export const PurchaseManager: React.FC = () => {
             <span>Paramètres CSV</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setShowAddModal(true)}
-            className="flex items-center justify-center space-x-2 px-4 min-h-[44px] sm:min-h-[38px] bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-blue-900/30 w-full sm:w-auto cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Saisir un Nouvel Achat</span>
-          </button>
+          {canManagePurchases && (
+            <button
+              type="button"
+              onClick={() => setShowAddModal(true)}
+              className="flex items-center justify-center space-x-2 px-4 min-h-[44px] sm:min-h-[38px] bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs transition-all shadow-md shadow-blue-900/30 w-full sm:w-auto cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Saisir un Nouvel Achat</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {cloudSyncStatus === 'error' && cloudSyncError && (
+        <div className="bg-amber-950/60 border border-amber-700/70 text-amber-200 px-4 py-3 rounded-xl flex items-center space-x-2.5 text-xs">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span className="font-semibold">{cloudSyncError}</span>
+        </div>
+      )}
 
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -548,11 +619,14 @@ export const PurchaseManager: React.FC = () => {
             <select
               value={locationFilter}
               onChange={(e) => setLocationFilter(e.target.value)}
+              disabled={Boolean(allowedLocationIds && authorizedLocations.length <= 1)}
               aria-label="Filtrer par magasin"
-              className="w-full xl:w-auto min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
+              className="w-full xl:w-auto min-h-[44px] sm:min-h-[36px] bg-slate-800 border border-slate-700 text-white text-xs rounded-lg px-2.5 py-1.5 font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none disabled:opacity-75"
             >
-              <option value="all">Tous les magasins</option>
-              {locations.map((loc) => (
+              {(!allowedLocationIds || authorizedLocations.length > 1) && (
+                <option value="all">Tous les magasins</option>
+              )}
+              {authorizedLocations.map((loc) => (
                 <option key={loc.id} value={loc.id}>
                   {loc.name}
                 </option>
@@ -807,26 +881,30 @@ export const PurchaseManager: React.FC = () => {
                     </td>
 
                     <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => handleOpenEdit(p)}
-                        className="px-2.5 py-1.5 min-h-[44px] sm:min-h-[30px] bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700 text-xs font-semibold inline-flex items-center space-x-1 cursor-pointer"
-                        aria-label={`Modifier le bon ${p.referenceNo}`}
-                        title="Modifier le Bon d'Achat"
-                      >
-                        <Edit2 className="w-3.5 h-3.5 text-blue-400" />
-                        <span>Modifier</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeletingPurchase(p)}
-                        className="px-2.5 py-1.5 min-h-[44px] sm:min-h-[30px] bg-slate-800 hover:bg-rose-950/80 text-rose-400 hover:text-rose-300 rounded-lg border border-slate-700 hover:border-rose-800 text-xs font-semibold inline-flex items-center space-x-1 transition-colors cursor-pointer"
-                        aria-label={`Supprimer le bon ${p.referenceNo}`}
-                        title="Supprimer le Bon d'Achat"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Supprimer</span>
-                      </button>
+                      {canManagePurchases && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEdit(p)}
+                            className="px-2.5 py-1.5 min-h-[44px] sm:min-h-[30px] bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg border border-slate-700 text-xs font-semibold inline-flex items-center space-x-1 cursor-pointer"
+                            aria-label={`Modifier le bon ${p.referenceNo}`}
+                            title="Modifier le Bon d'Achat"
+                          >
+                            <Edit2 className="w-3.5 h-3.5 text-blue-400" />
+                            <span>Modifier</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeletingPurchase(p)}
+                            className="px-2.5 py-1.5 min-h-[44px] sm:min-h-[30px] bg-slate-800 hover:bg-rose-950/80 text-rose-400 hover:text-rose-300 rounded-lg border border-slate-700 hover:border-rose-800 text-xs font-semibold inline-flex items-center space-x-1 transition-colors cursor-pointer"
+                            aria-label={`Supprimer le bon ${p.referenceNo}`}
+                            title="Supprimer le Bon d'Achat"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Supprimer</span>
+                          </button>
+                        </>
+                      )}
                     </td>
                   </tr>
                 );
@@ -888,9 +966,10 @@ export const PurchaseManager: React.FC = () => {
                   <select
                     value={locationId}
                     onChange={(e) => setLocationId(e.target.value)}
-                    className="w-full bg-slate-800 border border-slate-700 text-white rounded-lg p-2 font-bold"
+                    disabled={Boolean(allowedLocationIds && authorizedLocations.length <= 1)}
+                    className="w-full bg-slate-800 border border-slate-700 text-white rounded-lg p-2 font-bold disabled:opacity-75"
                   >
-                    {locations.map((l) => (
+                    {authorizedLocations.map((l) => (
                       <option key={l.id} value={l.id}>
                         {l.name}
                       </option>
@@ -1143,9 +1222,10 @@ export const PurchaseManager: React.FC = () => {
                   <select
                     value={editLocationId}
                     onChange={(e) => setEditLocationId(e.target.value)}
-                    className="w-full bg-slate-800 border border-slate-700 text-white rounded-lg p-2 font-bold"
+                    disabled={Boolean(allowedLocationIds && authorizedLocations.length <= 1)}
+                    className="w-full bg-slate-800 border border-slate-700 text-white rounded-lg p-2 font-bold disabled:opacity-75"
                   >
-                    {locations.map((l) => (
+                    {authorizedLocations.map((l) => (
                       <option key={l.id} value={l.id}>
                         {l.name}
                       </option>
