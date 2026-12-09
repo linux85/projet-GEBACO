@@ -617,6 +617,174 @@ export async function flushQueuedEntityDeletionsToFirestore(options?: {
   }
 }
 
+const recentCloudWriteTimestamps = new Set<string>();
+const lastMirroredTenantUpdatedAtByBiz = new Map<string, string>();
+
+function recordOwnCloudWriteTimestamp(updatedAt: string, mirroredBizIds: string[] = []): void {
+  if (!updatedAt) return;
+  recentCloudWriteTimestamps.add(updatedAt);
+  if (recentCloudWriteTimestamps.size > 40) {
+    const oldest = recentCloudWriteTimestamps.values().next().value;
+    if (oldest !== undefined) recentCloudWriteTimestamps.delete(oldest);
+  }
+  for (const bizId of mirroredBizIds) {
+    lastMirroredTenantUpdatedAtByBiz.set(bizId, updatedAt);
+  }
+}
+
+export function reconcileTenantCollectionsIntoMaster(
+  base: ERPSharedData,
+  incoming: ERPSharedData,
+  options?: {
+    blockedDeletions?: QueuedEntityDeletion[];
+    extraDeletedSaleIds?: Iterable<string>;
+    extraDeletedPurchaseIds?: Iterable<string>;
+    updateExistingCollections?: Set<string>;
+  }
+): { next: ERPSharedData; changed: boolean } {
+  const queued = options?.blockedDeletions ?? getQueuedCloudEntityDeletions();
+  const blockedByCollection = new Map<string, Set<string>>();
+  for (const q of queued) {
+    if (!q?.collection || !q?.id) continue;
+    let set = blockedByCollection.get(q.collection);
+    if (!set) {
+      set = new Set<string>();
+      blockedByCollection.set(q.collection, set);
+    }
+    set.add(q.id);
+  }
+  if (options?.extraDeletedSaleIds) {
+    let set = blockedByCollection.get('sales');
+    if (!set) {
+      set = new Set<string>();
+      blockedByCollection.set('sales', set);
+    }
+    for (const id of options.extraDeletedSaleIds) set.add(id);
+  }
+  if (options?.extraDeletedPurchaseIds) {
+    let set = blockedByCollection.get('purchases');
+    if (!set) {
+      set = new Set<string>();
+      blockedByCollection.set('purchases', set);
+    }
+    for (const id of options.extraDeletedPurchaseIds) set.add(id);
+  }
+
+  let changed = false;
+
+  const mergeArray = <T extends { id: string }>(
+    baseArr: T[] | undefined,
+    incArr: T[] | undefined,
+    collectionName: string,
+    placement: 'prepend' | 'append',
+    sortFn?: (a: T, b: T) => number
+  ): T[] => {
+    const baseList = Array.isArray(baseArr) ? [...baseArr] : [];
+    const incList = Array.isArray(incArr) ? incArr : [];
+    if (incList.length === 0) return baseList;
+
+    const blocked = blockedByCollection.get(collectionName);
+    const allowUpdateExisting = options?.updateExistingCollections?.has(collectionName) ?? false;
+    const indexById = new Map<string, number>();
+    baseList.forEach((item, idx) => {
+      if (item?.id) indexById.set(item.id, idx);
+    });
+
+    const additions: T[] = [];
+    let localChanged = false;
+    for (const item of incList) {
+      if (!item?.id) continue;
+      if (blocked?.has(item.id)) continue;
+      const existingIdx = indexById.get(item.id);
+      if (existingIdx === undefined) {
+        additions.push(item);
+        indexById.set(item.id, -1);
+        localChanged = true;
+      } else if (
+        allowUpdateExisting &&
+        existingIdx >= 0 &&
+        JSON.stringify(baseList[existingIdx]) !== JSON.stringify(item)
+      ) {
+        baseList[existingIdx] = item;
+        localChanged = true;
+      }
+    }
+
+    if (!localChanged) return baseList;
+    changed = true;
+    const combined =
+      placement === 'prepend' ? [...additions, ...baseList] : [...baseList, ...additions];
+    if (sortFn) {
+      combined.sort(sortFn);
+    }
+    return combined;
+  };
+
+  const next: ERPSharedData = {
+    ...base,
+    categories: mergeArray(base.categories, incoming.categories, 'categories', 'append'),
+    subCategories: mergeArray(base.subCategories, incoming.subCategories, 'sub_categories', 'append'),
+    brands: mergeArray(base.brands, incoming.brands, 'brands', 'append'),
+    units: mergeArray(base.units, incoming.units, 'units', 'append'),
+    variationTemplates: mergeArray(
+      base.variationTemplates,
+      incoming.variationTemplates,
+      'variation_templates',
+      'append'
+    ),
+    contacts: mergeArray(base.contacts, incoming.contacts, 'contacts', 'append'),
+    products: mergeArray(base.products, incoming.products, 'products', 'append'),
+    purchases: mergeArray(
+      base.purchases,
+      incoming.purchases,
+      'purchases',
+      'prepend',
+      (a, b) => (b.purchaseDate || '').localeCompare(a.purchaseDate || '')
+    ),
+    sales: mergeArray(
+      base.sales,
+      incoming.sales,
+      'sales',
+      'prepend',
+      (a, b) => (b.saleDate || '').localeCompare(a.saleDate || '')
+    ),
+    expenseCategories: mergeArray(
+      base.expenseCategories,
+      incoming.expenseCategories,
+      'expense_categories',
+      'append'
+    ),
+    expenses: mergeArray(base.expenses, incoming.expenses, 'expenses', 'prepend'),
+    stockAdjustments: mergeArray(
+      base.stockAdjustments,
+      incoming.stockAdjustments,
+      'stock_adjustments',
+      'prepend'
+    ),
+    stockTransfers: mergeArray(
+      base.stockTransfers,
+      incoming.stockTransfers,
+      'stock_transfers',
+      'prepend'
+    ),
+    stockInventories: mergeArray(
+      base.stockInventories,
+      incoming.stockInventories,
+      'stock_inventories',
+      'prepend'
+    ),
+    registerLogs: mergeArray(base.registerLogs, incoming.registerLogs, 'register_logs', 'prepend'),
+    barcodeSettings: mergeArray(
+      base.barcodeSettings,
+      incoming.barcodeSettings,
+      'barcode_settings',
+      'append'
+    ),
+  };
+
+  return { next, changed };
+}
+
 async function saveERPStateToCloudInternal(
   state: ERPState | ERPSharedData,
   explicitUpdatedAt?: string,
@@ -635,7 +803,7 @@ async function saveERPStateToCloudInternal(
 
     const rawShared: ERPSharedData =
       'isAuthenticated' in state ? extractSharedERPData(state as ERPState) : (state as ERPSharedData);
-    const sanitizedShared: ERPSharedData = {
+    let sanitizedShared: ERPSharedData = {
       ...rawShared,
       users: sanitizeUsersForCloud(rawShared.users || []),
     };
@@ -655,6 +823,7 @@ async function saveERPStateToCloudInternal(
       }
       targetDocId = accessProfile.businessId || resolvedBusinessId;
       path = `${CLOUD_STATE_COLLECTION}/${targetDocId}`;
+      recordOwnCloudWriteTimestamp(updatedAt, [targetDocId]);
       const tenantData = extractTenantSharedData(sanitizedShared, targetDocId);
       const payload = JSON.stringify(tenantData);
       await writeERPStatePayloadDoc(targetDocId, targetDocId, payload, updatedAt);
@@ -667,6 +836,44 @@ async function saveERPStateToCloudInternal(
       await flushQueuedEntityDeletionsToFirestore({ isRoot: false, accessProfile }).catch(() => {});
       return { ok: true };
     }
+
+    // Root Admin: reconcile any concurrent non-root writes from tenant docs before writing master + mirrors
+    const queuedDeletions = getQueuedCloudEntityDeletions();
+    for (const biz of (sanitizedShared.businesses || []).slice(0, 10)) {
+      if (!biz?.id || !VALID_ID_REGEX.test(biz.id)) continue;
+      try {
+        const tenantSnap = await getDoc(doc(db, CLOUD_STATE_COLLECTION, biz.id));
+        if (!tenantSnap.exists()) continue;
+        const tenantMeta = tenantSnap.data();
+        const tenantUpdatedAt = typeof tenantMeta?.updatedAt === 'string' ? tenantMeta.updatedAt : '';
+        if (
+          !tenantMeta ||
+          (tenantUpdatedAt &&
+            (recentCloudWriteTimestamps.has(tenantUpdatedAt) ||
+              lastMirroredTenantUpdatedAtByBiz.get(biz.id) === tenantUpdatedAt))
+        ) {
+          continue;
+        }
+        const tenantParsed = await readERPStatePayloadDoc(biz.id, tenantMeta);
+        if (!tenantParsed) continue;
+        const reconciled = reconcileTenantCollectionsIntoMaster(sanitizedShared, tenantParsed, {
+          blockedDeletions: queuedDeletions,
+        });
+        if (reconciled.changed) {
+          sanitizedShared = reconciled.next;
+        }
+        if (tenantUpdatedAt) {
+          lastMirroredTenantUpdatedAtByBiz.set(biz.id, tenantUpdatedAt);
+        }
+      } catch {
+        // Non-fatal pre-mirror check
+      }
+    }
+
+    const mirroredBizIds = (sanitizedShared.businesses || [])
+      .map((b) => b?.id)
+      .filter((id): id is string => Boolean(id));
+    recordOwnCloudWriteTimestamp(updatedAt, mirroredBizIds);
 
     // Root Admin: save master_erp_state (inline or chunked)
     const masterPayload = JSON.stringify(sanitizedShared);
@@ -770,28 +977,14 @@ export async function loadERPStateFromCloudDetailed(
     if (snap.exists()) {
       const data = snap.data();
       if (data) {
-        const parsed = await readERPStatePayloadDoc(targetDocId, data);
+        let parsed = await readERPStatePayloadDoc(targetDocId, data);
         if (parsed) {
           const masterUpdatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : undefined;
 
-          // Root Admin: reconcile any newer sales/purchases/contacts saved in isolated tenant docs (`erp_state/{bizId}`)
+          // Root Admin: reconcile any newer records saved in isolated tenant docs (`erp_state/{bizId}`)
           if (isRoot && Array.isArray(parsed.businesses) && parsed.businesses.length > 0) {
             const masterMs = masterUpdatedAt ? Date.parse(masterUpdatedAt) : 0;
             const queuedDeletions = getQueuedCloudEntityDeletions();
-            const queuedDeletedSaleIds = new Set(
-              queuedDeletions
-                .filter((d) => d.collection === 'sales')
-                .map((d) => d.id)
-            );
-            const queuedDeletedPurchaseIds = new Set(
-              queuedDeletions
-                .filter((d) => d.collection === 'purchases')
-                .map((d) => d.id)
-            );
-            const existingSaleIds = new Set((parsed.sales || []).map((s) => s.id));
-            const existingPurchaseIds = new Set((parsed.purchases || []).map((p) => p.id));
-            const existingContactIds = new Set((parsed.contacts || []).map((c) => c.id));
-            const existingLogIds = new Set((parsed.registerLogs || []).map((r) => r.id));
 
             for (const biz of parsed.businesses.slice(0, 10)) {
               if (!biz?.id || !VALID_ID_REGEX.test(biz.id)) continue;
@@ -802,35 +995,26 @@ export async function loadERPStateFromCloudDetailed(
                 if (!tenantMeta) continue;
                 const tenantUpdatedAt =
                   typeof tenantMeta.updatedAt === 'string' ? tenantMeta.updatedAt : '';
+                if (tenantUpdatedAt) {
+                  lastMirroredTenantUpdatedAtByBiz.set(biz.id, tenantUpdatedAt);
+                }
                 const tenantMs = tenantUpdatedAt ? Date.parse(tenantUpdatedAt) : 0;
                 if (masterMs && tenantMs && tenantMs <= masterMs) continue;
 
                 const tenantParsed = await readERPStatePayloadDoc(biz.id, tenantMeta);
                 if (!tenantParsed) continue;
 
-                for (const s of tenantParsed.sales || []) {
-                  if (s?.id && !existingSaleIds.has(s.id) && !queuedDeletedSaleIds.has(s.id)) {
-                    parsed.sales = [s, ...(parsed.sales || [])];
-                    existingSaleIds.add(s.id);
-                  }
-                }
-                for (const p of tenantParsed.purchases || []) {
-                  if (p?.id && !existingPurchaseIds.has(p.id) && !queuedDeletedPurchaseIds.has(p.id)) {
-                    parsed.purchases = [p, ...(parsed.purchases || [])];
-                    existingPurchaseIds.add(p.id);
-                  }
-                }
-                for (const c of tenantParsed.contacts || []) {
-                  if (c?.id && !existingContactIds.has(c.id)) {
-                    parsed.contacts = [...(parsed.contacts || []), c];
-                    existingContactIds.add(c.id);
-                  }
-                }
-                for (const r of tenantParsed.registerLogs || []) {
-                  if (r?.id && !existingLogIds.has(r.id)) {
-                    parsed.registerLogs = [r, ...(parsed.registerLogs || [])];
-                    existingLogIds.add(r.id);
-                  }
+                const reconciled = reconcileTenantCollectionsIntoMaster(parsed, tenantParsed, {
+                  blockedDeletions: queuedDeletions,
+                  updateExistingCollections: new Set([
+                    'sales',
+                    'purchases',
+                    'register_logs',
+                    'stock_inventories',
+                  ]),
+                });
+                if (reconciled.changed) {
+                  parsed = reconciled.next;
                 }
               } catch {
                 // Non-fatal tenant reconciliation failure

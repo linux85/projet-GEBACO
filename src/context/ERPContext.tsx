@@ -28,6 +28,7 @@ import {
   saveMultiplePurchaseDocsToFirestore,
   subscribeToPurchasesCloud,
   PurchasesCloudSnapshotUpdate,
+  reconcileTenantCollectionsIntoMaster,
   syncUserAccessDirectory,
   fetchCurrentUserAccessProfile,
   CloudUserAccessProfile,
@@ -327,7 +328,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const isCloudSaveInFlightRef = useRef<boolean>(false);
   const localMutationSeqRef = useRef<number>(0);
   const syncedMutationSeqRef = useRef<number>(0);
-  const lastOwnWriteUpdatedAtRef = useRef<string | null>(null);
+  const ownWriteUpdatedAtSetRef = useRef<Set<string>>(new Set());
+  const latestOwnWriteMsRef = useRef<number>(0);
   const masterUpdatedAtRef = useRef<string | null>(null);
   const pendingLogoutFlushRef = useRef<Promise<void> | null>(null);
   const cloudSnapshotUnsubRef = useRef<(() => void) | null>(null);
@@ -336,15 +338,43 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const cloudPurchasesByIdRef = useRef<Map<string, Purchase>>(new Map());
   const deletedPurchaseIdsRef = useRef<Set<string>>(new Set());
   const isInitialCloudLoadDone = useRef(false);
-  const isSyncingFromCloud = useRef(false);
-  const suppressMutationTrackingRef = useRef(false);
+  const suppressedSharedJsonSetRef = useRef<Set<string>>(new Set());
   const hasUserMutatedRef = useRef(false);
   const idbHydrationPromiseRef = useRef<Promise<void> | null>(null);
+
+  const recordOwnCloudWrite = (iso: string) => {
+    if (!iso) return;
+    ownWriteUpdatedAtSetRef.current.add(iso);
+    if (ownWriteUpdatedAtSetRef.current.size > 40) {
+      const oldest = ownWriteUpdatedAtSetRef.current.values().next().value;
+      if (oldest !== undefined) ownWriteUpdatedAtSetRef.current.delete(oldest);
+    }
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms)) {
+      latestOwnWriteMsRef.current = Math.max(latestOwnWriteMsRef.current, ms);
+    }
+  };
+
+  const registerSuppressedState = (nextState: ERPState) => {
+    const sharedJson = JSON.stringify(extractSharedERPData(nextState));
+    suppressedSharedJsonSetRef.current.add(sharedJson);
+    if (suppressedSharedJsonSetRef.current.size > 25) {
+      const oldest = suppressedSharedJsonSetRef.current.values().next().value;
+      if (oldest !== undefined) suppressedSharedJsonSetRef.current.delete(oldest);
+    }
+  };
+
+  const markLocalMutationNow = () => {
+    hasUserMutatedRef.current = true;
+    localMutationSeqRef.current += 1;
+    markLocalDataModified();
+  };
 
   const hasUnsyncedLocalMutations = (): boolean =>
     localMutationSeqRef.current > syncedMutationSeqRef.current ||
     isCloudSaveInFlightRef.current ||
     pendingCloudSaveTimerRef.current !== null ||
+    retryCloudSaveTimerRef.current !== null ||
     getSyncMetadata().hasPendingCloudSync;
 
   const clearLogoutReason = () => setLogoutReason(null);
@@ -374,8 +404,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           hasIDBOverflowMarker() || !hadLocalStorageState;
         if (!shouldHydrateFromIDB) return;
 
-        suppressMutationTrackingRef.current = true;
         setState((prev) => {
+          if (hasUserMutatedRef.current) return prev;
           const hydrated = normalizeERPState({
             ...idbResult.state,
             isAuthenticated: prev.isAuthenticated,
@@ -386,6 +416,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               prev.currentLocationId || idbResult.state.currentLocationId,
             language: prev.language || idbResult.state.language,
           });
+          registerSuppressedState(hydrated);
           stateRef.current = hydrated;
           lastSavedSharedJsonRef.current = JSON.stringify(
             extractSharedERPData(hydrated)
@@ -522,7 +553,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             users: nextUsers,
             currentUserId: matchingUser.id,
           };
-          suppressMutationTrackingRef.current = true;
+          registerSuppressedState(next);
           saveERPState(next);
           return next;
         });
@@ -581,8 +612,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (cloudSalesByIdRef.current.size === 0 && removedSet.size === 0) return;
 
-      suppressMutationTrackingRef.current = true;
       setState((prev) => {
+        const unsynced = hasUnsyncedLocalMutations();
         const nextMap = new Map<string, Sale>();
         for (const existing of prev.sales || []) {
           if (existing?.id && !removedSet.has(existing.id) && !blockedDeleted.has(existing.id)) {
@@ -596,21 +627,20 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (!prevSale) {
             nextMap.set(id, cloudSale);
             changed = true;
-          } else if (JSON.stringify(prevSale) !== JSON.stringify(cloudSale)) {
+          } else if (!unsynced && JSON.stringify(prevSale) !== JSON.stringify(cloudSale)) {
             nextMap.set(id, cloudSale);
             changed = true;
           }
         }
         if (!changed) {
-          suppressMutationTrackingRef.current = false;
           return prev;
         }
         const mergedSales = Array.from(nextMap.values()).sort((a, b) =>
           (b.saleDate || '').localeCompare(a.saleDate || '')
         );
         const next = normalizeERPState({ ...prev, sales: mergedSales });
+        registerSuppressedState(next);
         saveERPState(next);
-        lastSavedSharedJsonRef.current = JSON.stringify(extractSharedERPData(next));
         return next;
       });
     };
@@ -635,8 +665,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (cloudPurchasesByIdRef.current.size === 0 && removedSet.size === 0) return;
 
-      suppressMutationTrackingRef.current = true;
       setState((prev) => {
+        const unsynced = hasUnsyncedLocalMutations();
         const nextMap = new Map<string, Purchase>();
         for (const existing of prev.purchases || []) {
           if (existing?.id && !removedSet.has(existing.id) && !blockedDeleted.has(existing.id)) {
@@ -650,21 +680,20 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (!prevPurchase) {
             nextMap.set(id, cloudPurchase);
             changed = true;
-          } else if (JSON.stringify(prevPurchase) !== JSON.stringify(cloudPurchase)) {
+          } else if (!unsynced && JSON.stringify(prevPurchase) !== JSON.stringify(cloudPurchase)) {
             nextMap.set(id, cloudPurchase);
             changed = true;
           }
         }
         if (!changed) {
-          suppressMutationTrackingRef.current = false;
           return prev;
         }
         const mergedPurchases = Array.from(nextMap.values()).sort((a, b) =>
           (b.purchaseDate || '').localeCompare(a.purchaseDate || '')
         );
         const next = normalizeERPState({ ...prev, purchases: mergedPurchases });
+        registerSuppressedState(next);
         saveERPState(next);
-        lastSavedSharedJsonRef.current = JSON.stringify(extractSharedERPData(next));
         return next;
       });
     };
@@ -704,12 +733,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         cloudData: ReturnType<typeof extractSharedERPData>,
         accessProfile: CloudUserAccessProfile | null
       ) => {
-        if (localMutationSeqRef.current > syncedMutationSeqRef.current || isCloudSaveInFlightRef.current) {
+        if (hasUnsyncedLocalMutations()) {
           return;
         }
-        isSyncingFromCloud.current = true;
         setState((prev) => {
-          if (localMutationSeqRef.current > syncedMutationSeqRef.current || isCloudSaveInFlightRef.current) {
+          if (hasUnsyncedLocalMutations()) {
             return prev;
           }
           const prevActiveUser = prev.users.find((u) => u && u.id === prev.currentUserId);
@@ -789,7 +817,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             validBizId
           );
 
-          // Preserve live /sales and /purchases records fetched via real-time listeners so erp_state never hides them
+          // Preserve live /sales and /purchases records fetched via real-time listeners so erp_state never reverts/hides them
           const blockedDeleted = getBlockedDeletedSaleIds();
           const salesById = new Map<string, Sale>();
           for (const s of cloudData.sales || []) {
@@ -798,7 +826,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
           }
           for (const [id, liveSale] of cloudSalesByIdRef.current.entries()) {
-            if (!blockedDeleted.has(id) && !salesById.has(id)) {
+            if (!blockedDeleted.has(id)) {
               salesById.set(id, liveSale);
             }
           }
@@ -814,7 +842,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
           }
           for (const [id, livePurchase] of cloudPurchasesByIdRef.current.entries()) {
-            if (!blockedDeletedPurchases.has(id) && !purchasesById.has(id)) {
+            if (!blockedDeletedPurchases.has(id)) {
               purchasesById.set(id, livePurchase);
             }
           }
@@ -839,6 +867,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               language: prev.language,
             }
           );
+          registerSuppressedState(merged);
           saveERPState(merged);
           return merged;
         });
@@ -876,27 +905,66 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             masterUpdatedAtRef.current = cloudResult.updatedAt;
           }
           const syncMeta = getSyncMetadata();
-          const localMutationMs = syncMeta.lastLocalMutationAt
-            ? Date.parse(syncMeta.lastLocalMutationAt)
-            : 0;
-          const cloudUpdatedMs = cloudResult.updatedAt ? Date.parse(cloudResult.updatedAt) : 0;
-          const hasInSessionMutations =
-            localMutationSeqRef.current > syncedMutationSeqRef.current;
-          const localIsNewer =
-            hasInSessionMutations ||
-            (syncMeta.hasPendingCloudSync &&
-              localMutationMs > 0 &&
-              (!cloudUpdatedMs || localMutationMs > cloudUpdatedMs));
+          const hasPendingLocalChanges =
+            localMutationSeqRef.current > syncedMutationSeqRef.current ||
+            syncMeta.hasPendingCloudSync;
 
-          if (localIsNewer) {
+          if (hasPendingLocalChanges) {
+            // Preserve all unsynced local recordings AND merge any non-conflicting records created by teammates in cloud
+            const reconciled = reconcileTenantCollectionsIntoMaster(
+              extractSharedERPData(stateRef.current),
+              cloudResult.data,
+              {
+                extraDeletedSaleIds: deletedSaleIdsRef.current,
+                extraDeletedPurchaseIds: deletedPurchaseIdsRef.current,
+              }
+            );
+            let stateToUpload = stateRef.current;
+            if (reconciled.changed) {
+              const mergedPending = normalizeERPState(
+                {
+                  ...stateRef.current,
+                  ...reconciled.next,
+                },
+                {
+                  currentUserId: stateRef.current.currentUserId,
+                  currentBusinessId: stateRef.current.currentBusinessId,
+                  currentLocationId: stateRef.current.currentLocationId,
+                  isAuthenticated: stateRef.current.isAuthenticated,
+                  language: stateRef.current.language,
+                }
+              );
+              stateToUpload = mergedPending;
+              stateRef.current = mergedPending;
+              saveERPState(mergedPending);
+              setState((prev) => {
+                const next = normalizeERPState(
+                  {
+                    ...prev,
+                    ...reconciled.next,
+                  },
+                  {
+                    currentUserId: prev.currentUserId,
+                    currentBusinessId: prev.currentBusinessId,
+                    currentLocationId: prev.currentLocationId,
+                    isAuthenticated: prev.isAuthenticated,
+                    language: prev.language,
+                  }
+                );
+                registerSuppressedState(next);
+                saveERPState(next);
+                return next;
+              });
+            }
+
             const targetSeq = localMutationSeqRef.current;
             const nowIso = new Date().toISOString();
             const syncedMutationAt = syncMeta.lastLocalMutationAt || nowIso;
             isCloudSaveInFlightRef.current = true;
-            lastOwnWriteUpdatedAtRef.current = nowIso;
+            recordOwnCloudWrite(nowIso);
             let saved = false;
             try {
-              saved = await saveERPStateToCloud(stateRef.current, nowIso, {
+              saved = await saveERPStateToCloud(stateToUpload, nowIso, {
                 businessId: resolvedBizId,
               });
             } finally {
@@ -938,7 +1006,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const nowIso = new Date().toISOString();
             const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
             isCloudSaveInFlightRef.current = true;
-            lastOwnWriteUpdatedAtRef.current = nowIso;
+            recordOwnCloudWrite(nowIso);
             let saved = false;
             try {
               saved = await saveERPStateToCloud(stateRef.current, nowIso, {
@@ -1016,8 +1084,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
             if (
               incomingUpdatedAt &&
-              lastOwnWriteUpdatedAtRef.current &&
-              incomingUpdatedAt === lastOwnWriteUpdatedAtRef.current
+              ownWriteUpdatedAtSetRef.current.has(incomingUpdatedAt)
+            ) {
+              return;
+            }
+            const incomingMs = incomingUpdatedAt ? Date.parse(incomingUpdatedAt) : 0;
+            if (
+              incomingMs > 0 &&
+              latestOwnWriteMsRef.current > 0 &&
+              incomingMs < latestOwnWriteMsRef.current
             ) {
               return;
             }
@@ -1025,7 +1100,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const localMutationMs = syncMeta.lastLocalMutationAt
               ? Date.parse(syncMeta.lastLocalMutationAt)
               : 0;
-            const incomingMs = incomingUpdatedAt ? Date.parse(incomingUpdatedAt) : 0;
             if (
               localMutationMs > 0 &&
               (!incomingMs || localMutationMs > incomingMs)
@@ -1125,57 +1199,58 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!tenantData) return;
         if (
           tenantUpdatedAt &&
-          lastOwnWriteUpdatedAtRef.current &&
-          tenantUpdatedAt === lastOwnWriteUpdatedAtRef.current
+          ownWriteUpdatedAtSetRef.current.has(tenantUpdatedAt)
+        ) {
+          return;
+        }
+        const tenantMs = tenantUpdatedAt ? Date.parse(tenantUpdatedAt) : 0;
+        if (
+          tenantMs > 0 &&
+          latestOwnWriteMsRef.current > 0 &&
+          tenantMs < latestOwnWriteMsRef.current
         ) {
           return;
         }
         const masterMs = masterUpdatedAtRef.current ? Date.parse(masterUpdatedAtRef.current) : 0;
-        const tenantMs = tenantUpdatedAt ? Date.parse(tenantUpdatedAt) : 0;
         if (masterMs && tenantMs && tenantMs <= masterMs) {
           return;
         }
         if (hasUnsyncedLocalMutations()) return;
 
-        const blockedDeletedSales = new Set<string>(deletedSaleIdsRef.current);
-        const blockedDeletedPurchases = new Set<string>(deletedPurchaseIdsRef.current);
-        for (const q of getQueuedCloudEntityDeletions()) {
-          if (q.collection === 'sales') blockedDeletedSales.add(q.id);
-          if (q.collection === 'purchases') blockedDeletedPurchases.add(q.id);
-        }
-
-        suppressMutationTrackingRef.current = true;
         setState((prev) => {
-          const existingSaleIds = new Set((prev.sales || []).map((s) => s.id));
-          const newSales = (tenantData.sales || []).filter(
-            (s) => s?.id && !existingSaleIds.has(s.id) && !blockedDeletedSales.has(s.id)
-          );
-          const existingPurchaseIds = new Set((prev.purchases || []).map((p) => p.id));
-          const newPurchases = (tenantData.purchases || []).filter(
-            (p) => p?.id && !existingPurchaseIds.has(p.id) && !blockedDeletedPurchases.has(p.id)
-          );
-          const existingContactIds = new Set((prev.contacts || []).map((c) => c.id));
-          const newContacts = (tenantData.contacts || []).filter(
-            (c) => c?.id && !existingContactIds.has(c.id)
-          );
-          if (newSales.length === 0 && newPurchases.length === 0 && newContacts.length === 0) {
-            suppressMutationTrackingRef.current = false;
+          if (hasUnsyncedLocalMutations()) return prev;
+          const prevShared = extractSharedERPData(prev);
+          const reconciled = reconcileTenantCollectionsIntoMaster(prevShared, tenantData, {
+            extraDeletedSaleIds: deletedSaleIdsRef.current,
+            extraDeletedPurchaseIds: deletedPurchaseIdsRef.current,
+            updateExistingCollections: new Set([
+              'sales',
+              'purchases',
+              'register_logs',
+              'stock_inventories',
+            ]),
+          });
+          if (!reconciled.changed) {
             return prev;
           }
-          newSales.forEach((s) => cloudSalesByIdRef.current.set(s.id, s));
-          newPurchases.forEach((p) => cloudPurchasesByIdRef.current.set(p.id, p));
+          const prevSaleIds = new Set((prev.sales || []).map((s) => s.id));
+          reconciled.next.sales.forEach((s) => {
+            if (s?.id && !prevSaleIds.has(s.id)) {
+              cloudSalesByIdRef.current.set(s.id, s);
+            }
+          });
+          const prevPurchaseIds = new Set((prev.purchases || []).map((p) => p.id));
+          reconciled.next.purchases.forEach((p) => {
+            if (p?.id && !prevPurchaseIds.has(p.id)) {
+              cloudPurchasesByIdRef.current.set(p.id, p);
+            }
+          });
           const next = normalizeERPState({
             ...prev,
-            sales: [...newSales, ...(prev.sales || [])].sort((a, b) =>
-              (b.saleDate || '').localeCompare(a.saleDate || '')
-            ),
-            purchases: [...newPurchases, ...(prev.purchases || [])].sort((a, b) =>
-              (b.purchaseDate || '').localeCompare(a.purchaseDate || '')
-            ),
-            contacts: [...(prev.contacts || []), ...newContacts],
+            ...reconciled.next,
           });
+          registerSuppressedState(next);
           saveERPState(next);
-          lastSavedSharedJsonRef.current = JSON.stringify(extractSharedERPData(next));
           return next;
         });
       },
@@ -1212,7 +1287,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
 
     isCloudSaveInFlightRef.current = true;
-    lastOwnWriteUpdatedAtRef.current = nowIso;
+    recordOwnCloudWrite(nowIso);
     let success = false;
     try {
       success = await saveERPStateToCloud(latestState, nowIso, {
@@ -1304,9 +1379,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const sharedChanged = currentSharedJson !== lastSavedSharedJsonRef.current;
     lastSavedSharedJsonRef.current = currentSharedJson;
 
-    if (isSyncingFromCloud.current || suppressMutationTrackingRef.current) {
-      isSyncingFromCloud.current = false;
-      suppressMutationTrackingRef.current = false;
+    if (suppressedSharedJsonSetRef.current.has(currentSharedJson)) {
+      suppressedSharedJsonSetRef.current.delete(currentSharedJson);
       if (
         isInitialCloudLoadDone.current &&
         state.isAuthenticated &&
@@ -1617,7 +1691,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setIdleTimeoutMs(res.idleTimeoutMs);
           setWarningLeadMs(res.warningLeadMs);
         }
-        suppressMutationTrackingRef.current = true;
         setState((prev) => {
           const targetUser = prev.users.find((u) => u.id === id);
           const next = {
@@ -1628,6 +1701,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               ? resolveLocationForUser(targetUser, 'all')
               : prev.currentLocationId,
           };
+          registerSuppressedState(next);
           saveERPState(next);
           return next;
         });
@@ -1728,7 +1802,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ? ['all']
       : accessProfile?.locationIds || sessionRes.locationIds || existing?.locationIds || [];
 
-    suppressMutationTrackingRef.current = true;
     setState((prev) => {
       const targetUser = prev.users.find(
         (u) =>
@@ -1780,6 +1853,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           currentLocationId: resolveLocationForUser(updatedTarget, prev.currentLocationId),
           isAuthenticated: true,
         };
+        registerSuppressedState(next);
         saveERPState(next);
         return next;
       }
@@ -1822,6 +1896,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         currentLocationId: resolveLocationForUser(newUser, prev.currentLocationId),
         isAuthenticated: true,
       };
+      registerSuppressedState(next);
       saveERPState(next);
       return next;
     });
@@ -1899,7 +1974,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? ['all']
         : accessProfile?.locationIds || serverAuth.locationIds;
 
-      suppressMutationTrackingRef.current = true;
       setState((prev) => {
         const matched = prev.users.find(
           (u) =>
@@ -1950,6 +2024,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             currentLocationId: resolveLocationForUser(updatedMatched, prev.currentLocationId),
             isAuthenticated: true,
           };
+          registerSuppressedState(next);
           saveERPState(next);
           return next;
         }
@@ -1976,6 +2051,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           currentLocationId: resolveLocationForUser(newUser, prev.currentLocationId),
           isAuthenticated: true,
         };
+        registerSuppressedState(next);
         saveERPState(next);
         return next;
       });
@@ -2098,7 +2174,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const nowIso = new Date().toISOString();
           const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
           isCloudSaveInFlightRef.current = true;
-          lastOwnWriteUpdatedAtRef.current = nowIso;
+          recordOwnCloudWrite(nowIso);
           let ok = false;
           try {
             ok = await saveERPStateToCloud(snapshotToFlush, nowIso, {
@@ -2205,7 +2281,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 currentBusinessId: resolvedBizId,
                 currentLocationId: resolveLocationForUser(createdUser, prev.currentLocationId),
               };
-              suppressMutationTrackingRef.current = true;
+              registerSuppressedState(next);
               saveERPState(next);
               return next;
             }
@@ -2242,7 +2318,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 prev.currentLocationId
               ),
             };
-            suppressMutationTrackingRef.current = true;
+            registerSuppressedState(next);
             saveERPState(next);
             return next;
           });
@@ -2295,6 +2371,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addBusiness = (biz: Omit<Business, 'id' | 'createdAt'>) => {
     if (!hasPermission('manage_businesses')) return;
+    markLocalMutationNow();
     const newBiz: Business = {
       ...biz,
       id: `biz-${Date.now()}`,
@@ -2346,6 +2423,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateBusiness = (business: Business) => {
     if (!hasPermission('manage_businesses')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       businesses: prev.businesses.map((b) => (b.id === business.id ? business : b)),
@@ -2356,6 +2434,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!hasPermission('manage_businesses')) return;
     const current = stateRef.current;
     if (current.businesses.length <= 1) return;
+    markLocalMutationNow();
 
     const deletions: QueuedEntityDeletion[] = [{ collection: 'businesses', id: businessId }];
     const collect = (col: string, items: { id: string; businessId?: string }[] = []) => {
@@ -2427,12 +2506,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addLocation = (location: Omit<BusinessLocation, 'id'>) => {
     if (!hasPermission('manage_locations')) return;
+    markLocalMutationNow();
     const newLoc: BusinessLocation = { ...location, id: `loc-${Date.now()}` };
     setState((prev) => ({ ...prev, locations: [...prev.locations, newLoc] }));
   };
 
   const updateLocation = (location: BusinessLocation) => {
     if (!hasPermission('manage_locations')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       locations: prev.locations.map((l) => (l.id === location.id ? location : l)),
@@ -2441,6 +2522,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteLocation = (locationId: string) => {
     if (!hasPermission('manage_locations')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'locations', id: locationId }]);
     setState((prev) => {
       const remainingLocations = prev.locations.filter((l) => l.id !== locationId);
@@ -2462,6 +2544,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!isFirebaseAdmin && usr.roleId === 'role-admin' && !hasPermission('manage_roles')) {
       throw new Error('Permission refusée : attribution du rôle administrateur non autorisée.');
     }
+    markLocalMutationNow();
     const { passwordHash: _stripHash, ...safeUser } = usr;
     const targetBizId = isFirebaseAdmin
       ? safeUser.businessId || currentBusiness.id
@@ -2494,6 +2577,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!isFirebaseAdmin && safeUser.roleId === 'role-admin' && !hasPermission('manage_roles')) {
       return;
     }
+    markLocalMutationNow();
     setState((prev) => {
       const existing = prev.users.find((u) => u.id === safeUser.id);
       if (
@@ -2526,6 +2610,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (userId === 'usr-firebase-admin' || userId === currentUser.id) return;
     const target = stateRef.current.users.find((u) => u.id === userId);
     if (!isFirebaseAdmin && target?.firebaseUid === FIREBASE_ADMIN_UID) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'users', id: userId }]);
     setState((prev) => {
       const targetUser = prev.users.find((u) => u.id === userId);
@@ -2543,6 +2628,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addRole = (role: Omit<Role, 'id' | 'isPredefined'>) => {
     if (!hasPermission('manage_roles')) return;
+    markLocalMutationNow();
     const sanitizedPerms = isFirebaseAdmin
       ? role.permissions
       : role.permissions.filter((p) => currentRole.permissions.includes(p));
@@ -2562,6 +2648,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const updateRole = (role: Role) => {
     if (!hasPermission('manage_roles')) return;
     if (!isFirebaseAdmin && role.id === 'role-admin') return;
+    markLocalMutationNow();
     const sanitizedPerms = isFirebaseAdmin
       ? role.permissions
       : role.permissions.filter((p) => currentRole.permissions.includes(p));
@@ -2582,6 +2669,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteRole = (roleId: string) => {
     if (!hasPermission('manage_roles')) return;
     if (roleId === 'role-admin') return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'roles', id: roleId }]);
     setState((prev) => {
       const next = {
@@ -2595,6 +2683,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addContact = (contact: Omit<Contact, 'id' | 'currentBalance'>) => {
     if (!hasPermission('manage_contacts')) return;
+    markLocalMutationNow();
     const newContact: Contact = {
       ...contact,
       id: `cnt-${Date.now()}`,
@@ -2605,6 +2694,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateContact = (contact: Contact) => {
     if (!hasPermission('manage_contacts')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       contacts: prev.contacts.map((c) => (c.id === contact.id ? contact : c)),
@@ -2613,6 +2703,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteContact = (contactId: string) => {
     if (!hasPermission('manage_contacts')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'contacts', id: contactId }]);
     setState((prev) => ({
       ...prev,
@@ -2622,6 +2713,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addProduct = (product: Omit<Product, 'id'>) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     const newProduct: Product = { ...product, id: `prd-${Date.now()}` };
     setState((prev) => ({ ...prev, products: [...prev.products, newProduct] }));
   };
@@ -2916,7 +3008,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     stateRef.current = nextState;
     saveERPState(nextState);
-    markLocalDataModified();
+    markLocalMutationNow();
     setState(nextState);
 
     return {
@@ -3011,7 +3103,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     stateRef.current = nextState;
     saveERPState(nextState);
-    markLocalDataModified();
+    markLocalMutationNow();
     setState(nextState);
 
     const totalBusinessProducts = nextProducts.filter((p) => p.businessId === bizId).length;
@@ -3052,13 +3144,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     stateRef.current = nextState;
     saveERPState(nextState);
-    markLocalDataModified();
+    markLocalMutationNow();
     setState(nextState);
     return removedCount;
   };
 
   const updateProduct = (product: Product) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       products: prev.products.map((p) => (p.id === product.id ? product : p)),
@@ -3067,6 +3160,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteProduct = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'products', id }]);
     setState((prev) => ({
       ...prev,
@@ -3077,6 +3171,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteProducts = (ids: string[]) => {
     if (!hasPermission('manage_products')) return;
     if (!ids || ids.length === 0) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions(ids.map((id) => ({ collection: 'products', id })));
     const idSet = new Set(ids);
     setState((prev) => ({
@@ -3087,12 +3182,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addCategory = (cat: Omit<Category, 'id'>) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     const newCat: Category = { ...cat, id: `cat-${Date.now()}` };
     setState((prev) => ({ ...prev, categories: [...prev.categories, newCat] }));
   };
 
   const updateCategory = (category: Category) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       categories: prev.categories.map((c) => (c.id === category.id ? category : c)),
@@ -3101,6 +3198,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteCategory = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     const removedSubIds = (stateRef.current.subCategories || [])
       .filter((s) => s.categoryId === id)
       .map((s) => ({ collection: 'sub_categories', id: s.id }));
@@ -3114,6 +3212,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addSubCategory = (subCat: Omit<SubCategory, 'id'>) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     const newSubCat: SubCategory = { ...subCat, id: `subcat-${Date.now()}` };
     setState((prev) => ({
       ...prev,
@@ -3123,6 +3222,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateSubCategory = (subCat: SubCategory) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       subCategories: (prev.subCategories || []).map((s) => (s.id === subCat.id ? subCat : s)),
@@ -3131,6 +3231,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteSubCategory = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'sub_categories', id }]);
     setState((prev) => ({
       ...prev,
@@ -3140,12 +3241,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addBrand = (brd: Omit<Brand, 'id'>) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     const newBrd: Brand = { ...brd, id: `brd-${Date.now()}` };
     setState((prev) => ({ ...prev, brands: [...prev.brands, newBrd] }));
   };
 
   const updateBrand = (brand: Brand) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       brands: prev.brands.map((b) => (b.id === brand.id ? brand : b)),
@@ -3154,6 +3257,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteBrand = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'brands', id }]);
     setState((prev) => ({
       ...prev,
@@ -3163,12 +3267,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addUnit = (unit: Omit<Unit, 'id'>) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     const newUnit: Unit = { ...unit, id: `unit-${Date.now()}` };
     setState((prev) => ({ ...prev, units: [...prev.units, newUnit] }));
   };
 
   const updateUnit = (unit: Unit) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       units: prev.units.map((u) => (u.id === unit.id ? unit : u)),
@@ -3177,6 +3283,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteUnit = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'units', id }]);
     setState((prev) => ({
       ...prev,
@@ -3186,6 +3293,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addVariationTemplate = (tpl: Omit<VariationTemplate, 'id'>) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     const newTpl: VariationTemplate = { ...tpl, id: `var-tpl-${Date.now()}` };
     setState((prev) => ({
       ...prev,
@@ -3195,6 +3303,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateVariationTemplate = (tpl: VariationTemplate) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       variationTemplates: prev.variationTemplates.map((v) => (v.id === tpl.id ? tpl : v)),
@@ -3203,6 +3312,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteVariationTemplate = (id: string) => {
     if (!hasPermission('manage_products')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'variation_templates', id }]);
     setState((prev) => ({
       ...prev,
@@ -3281,6 +3391,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updatePurchase = (updatedPurchase: Purchase) => {
     if (!hasPermission('manage_purchases')) return;
+    markLocalMutationNow();
     cloudPurchasesByIdRef.current.set(updatedPurchase.id, updatedPurchase);
     setState((prev) => {
       const oldPurchase = prev.purchases.find((p) => p.id === updatedPurchase.id);
@@ -3364,6 +3475,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deletePurchase = (purchaseId: string) => {
     if (!hasPermission('manage_purchases')) return;
+    markLocalMutationNow();
     deletedPurchaseIdsRef.current.add(purchaseId);
     cloudPurchasesByIdRef.current.delete(purchaseId);
     queueCloudEntityDeletions([{ collection: 'purchases', id: purchaseId }]);
@@ -4083,6 +4195,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (created > 0) {
+      markLocalMutationNow();
       const importedSales = nextSales.slice(0, created);
       importedSales.forEach((s) => {
         deletedSaleIdsRef.current.delete(s.id);
@@ -4119,6 +4232,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateSale = (updatedSale: Sale) => {
     if (!hasPermission('manage_sales')) return;
+    markLocalMutationNow();
     cloudSalesByIdRef.current.set(updatedSale.id, updatedSale);
     setState((prev) => {
       const oldSale = prev.sales.find((s) => s.id === updatedSale.id);
@@ -4211,6 +4325,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ) {
       return;
     }
+    markLocalMutationNow();
     deletedSaleIdsRef.current.add(saleId);
     cloudSalesByIdRef.current.delete(saleId);
     queueCloudEntityDeletions([{ collection: 'sales', id: saleId }]);
@@ -4268,6 +4383,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     paymentStatus: Sale['paymentStatus']
   ) => {
     if (!hasPermission('manage_sales')) return;
+    markLocalMutationNow();
     setState((prev) => {
       const existing = prev.sales.find((s) => s.id === saleId);
       if (!existing) return prev;
@@ -4342,12 +4458,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const recordExpense = (expense: Omit<Expense, 'id'>) => {
     if (!hasPermission('manage_expenses')) return;
+    markLocalMutationNow();
     const newExp: Expense = { ...expense, id: `exp-${Date.now()}` };
     setState((prev) => ({ ...prev, expenses: [newExp, ...prev.expenses] }));
   };
 
   const updateExpense = (expense: Expense) => {
     if (!hasPermission('manage_expenses')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       expenses: prev.expenses.map((e) => (e.id === expense.id ? expense : e)),
@@ -4356,6 +4474,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteExpense = (expenseId: string) => {
     if (!hasPermission('manage_expenses')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'expenses', id: expenseId }]);
     setState((prev) => ({
       ...prev,
@@ -4365,6 +4484,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addExpenseCategory = (cat: Omit<ExpenseCategory, 'id'>) => {
     if (!hasPermission('manage_expenses')) return;
+    markLocalMutationNow();
     const newCat: ExpenseCategory = { ...cat, id: `exp-cat-${Date.now()}` };
     setState((prev) => ({
       ...prev,
@@ -4374,6 +4494,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteExpenseCategory = (catId: string) => {
     if (!hasPermission('manage_expenses')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'expense_categories', id: catId }]);
     setState((prev) => ({
       ...prev,
@@ -4383,6 +4504,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const recordStockAdjustment = (adj: Omit<StockAdjustment, 'id'>) => {
     if (!hasPermission('adjust_stock')) return;
+    markLocalMutationNow();
     const newAdj: StockAdjustment = { ...adj, id: `adj-${Date.now()}` };
 
     setState((prev) => {
@@ -4424,6 +4546,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateStockAdjustment = (updatedAdj: StockAdjustment) => {
     if (!hasPermission('adjust_stock')) return;
+    markLocalMutationNow();
     setState((prev) => {
       const oldAdj = prev.stockAdjustments.find((a) => a.id === updatedAdj.id);
       if (!oldAdj) return prev;
@@ -4471,6 +4594,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteStockAdjustment = (adjId: string) => {
     if (!hasPermission('adjust_stock')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'stock_adjustments', id: adjId }]);
     setState((prev) => {
       const adj = prev.stockAdjustments.find((a) => a.id === adjId);
@@ -4509,6 +4633,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const recordStockTransfer = (transfer: Omit<StockTransfer, 'id'>) => {
     if (!hasPermission('adjust_stock')) return;
+    markLocalMutationNow();
     const newTrf: StockTransfer = { ...transfer, id: `trf-${Date.now()}` };
 
     setState((prev) => {
@@ -4546,6 +4671,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateStockTransfer = (updatedTrf: StockTransfer) => {
     if (!hasPermission('adjust_stock')) return;
+    markLocalMutationNow();
     setState((prev) => {
       const oldTrf = (prev.stockTransfers || []).find((t) => t.id === updatedTrf.id);
       if (!oldTrf) return prev;
@@ -4599,6 +4725,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteStockTransfer = (transferId: string) => {
     if (!hasPermission('adjust_stock')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'stock_transfers', id: transferId }]);
     setState((prev) => {
       const trf = (prev.stockTransfers || []).find((t) => t.id === transferId);
@@ -4711,6 +4838,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       accuracyRate: 100,
     };
 
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       stockInventories: [newInventory, ...(prev.stockInventories || [])],
@@ -4721,6 +4849,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateStockInventory = (updatedInv: StockInventory) => {
     if (!hasPermission('adjust_stock')) return;
+    markLocalMutationNow();
     // Recalculate item variances and aggregate inventory statistics
     const recalculatedItems = updatedInv.items.map((item) => {
       if (item.physicalQty !== null && item.physicalQty !== undefined) {
@@ -4780,6 +4909,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const reconcileStockInventory = (inventoryId: string) => {
     if (!hasPermission('adjust_stock')) return;
+    markLocalMutationNow();
     setState((prev) => {
       const inv = (prev.stockInventories || []).find((i) => i.id === inventoryId);
       if (!inv) return prev;
@@ -4874,6 +5004,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const cancelStockInventory = (inventoryId: string) => {
     if (!hasPermission('adjust_stock')) return;
+    markLocalMutationNow();
     setState((prev) => ({
       ...prev,
       stockInventories: (prev.stockInventories || []).map((i) =>
@@ -4884,6 +5015,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteStockInventory = (inventoryId: string) => {
     if (!hasPermission('adjust_stock')) return;
+    markLocalMutationNow();
     queueCloudEntityDeletions([{ collection: 'stock_inventories', id: inventoryId }]);
     setState((prev) => ({
       ...prev,
@@ -4893,6 +5025,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const openRegister = (initialCash: number) => {
     if (!hasPermission('access_pos') && !hasPermission('manage_settings')) return;
+    markLocalMutationNow();
     const defaultBizLocId =
       state.locations.find((l) => l.businessId === currentBusiness.id)?.id ||
       state.locations[0]?.id ||
@@ -4927,6 +5060,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ) {
       return;
     }
+    markLocalMutationNow();
     const safeActualCash = Math.max(0, Number(actualCash) || 0);
     setState((prev) => {
       const openLog = prev.registerLogs.find(
@@ -4964,7 +5098,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localMutationSeqRef.current = 0;
     syncedMutationSeqRef.current = 0;
     const fresh = resetERPState();
-    suppressMutationTrackingRef.current = true;
+    registerSuppressedState(fresh);
     stateRef.current = fresh;
     lastSavedSharedJsonRef.current = JSON.stringify(extractSharedERPData(fresh));
     setState(fresh);
@@ -4992,7 +5126,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         stateRef.current = normalized;
         saveERPState(normalized);
-        markLocalDataModified();
+        markLocalMutationNow();
         setState(normalized);
         return true;
       }
