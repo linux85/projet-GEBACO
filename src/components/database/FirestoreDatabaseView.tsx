@@ -22,11 +22,14 @@ import {
   FileCheck,
 } from 'lucide-react';
 import {
+  auth,
   db,
   syncAllEntitiesToFirestore,
   getFirestoreCollectionsStats,
   FirestoreEntityStats,
   testConnection,
+  isCurrentFirebaseRootAdmin,
+  FIREBASE_ADMIN_EMAIL,
 } from '../../lib/firebase';
 import firebaseConfig from '../../../firebase-applet-config.json';
 
@@ -62,6 +65,12 @@ export const FirestoreDatabaseView: React.FC = () => {
   }, []);
 
   const handleFullSync = async () => {
+    if (!auth.currentUser) {
+      setErrorMessage(
+        `Session Firebase absente : veuillez vous connecter avec le compte administrateur (${FIREBASE_ADMIN_EMAIL}) avant de synchroniser.`
+      );
+      return;
+    }
     setIsSyncingAll(true);
     setSyncProgressMessage('Initialisation de la synchronisation complète dans Firestore...');
     setSyncSuccessResult(null);
@@ -223,6 +232,27 @@ export const FirestoreDatabaseView: React.FC = () => {
         </div>
 
       </div>
+
+      {/* Firebase Auth Session Warning */}
+      {(!auth.currentUser || !isCurrentFirebaseRootAdmin()) && (
+        <div className="bg-amber-950/80 border border-amber-600/50 p-4 rounded-2xl flex items-start space-x-2.5 text-amber-200 text-xs font-medium">
+          <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+          <div>
+            {!auth.currentUser ? (
+              <span>
+                Aucune session Firebase active. Connectez-vous avec{' '}
+                <strong>{FIREBASE_ADMIN_EMAIL}</strong> pour synchroniser toutes les collections.
+              </span>
+            ) : (
+              <span>
+                Session Firebase actuelle : <strong>{auth.currentUser.email || auth.currentUser.uid}</strong>.{' '}
+                La synchronisation est limitée aux autorisations et magasins de ce compte (seul{' '}
+                <strong>{FIREBASE_ADMIN_EMAIL}</strong> dispose de l’accès administrateur complet).
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Progress & Alert Banners */}
       {isSyncingAll && (

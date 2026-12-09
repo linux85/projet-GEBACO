@@ -13,8 +13,11 @@ import {
 } from 'firebase/auth';
 import {
   getFirestore,
+  initializeFirestore,
+  Firestore,
   doc,
   getDoc,
+  getDocFromCache,
   setDoc,
   onSnapshot,
   getDocFromServer,
@@ -48,8 +51,18 @@ import { Sale, Purchase } from '../types';
 // Initialize Firebase App
 const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
-// CRITICAL: Initialize Firestore with the provisioned database ID
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+// CRITICAL: Initialize Firestore with the provisioned database ID + auto long-polling fallback for proxied/iframe networks
+let dbInstance: Firestore;
+try {
+  dbInstance = initializeFirestore(
+    app,
+    { experimentalAutoDetectLongPolling: true },
+    firebaseConfig.firestoreDatabaseId
+  );
+} catch {
+  dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+export const db = dbInstance;
 export const auth = getAuth(app);
 export const storage = getStorage(app, firebaseConfig.storageBucket);
 
@@ -99,6 +112,17 @@ export interface FirestoreErrorInfo {
       email?: string | null;
     }[];
   };
+}
+
+export function isTransientOfflineFirestoreError(error: unknown): boolean {
+  const code = typeof (error as any)?.code === 'string' ? (error as any).code : '';
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    msg.includes('client is offline') ||
+    msg.includes('could not reach cloud firestore backend') ||
+    msg.includes('network error')
+  );
 }
 
 // Universal Firestore error handler
@@ -180,6 +204,7 @@ export interface CloudStateLoadResult {
   updatedAt?: string;
   accessProfile?: CloudUserAccessProfile | null;
   accessError?: string;
+  isOffline?: boolean;
 }
 
 function stripUndefinedFields<T extends Record<string, any>>(obj: T): T {
@@ -217,6 +242,11 @@ const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 function sanitizeIdOrFallback(val: unknown, fallback: string): string {
   const s = typeof val === 'string' ? val.trim() : '';
   return VALID_ID_REGEX.test(s) ? s : fallback;
+}
+
+function sanitizeLocationIdOrFallback(val: unknown, fallback: string): string {
+  const s = typeof val === 'string' ? val.trim() : '';
+  return VALID_ID_REGEX.test(s) && s !== 'all' ? s : fallback;
 }
 
 function sanitizeOptId(val: unknown): string | undefined {
@@ -713,7 +743,30 @@ export async function loadERPStateFromCloudDetailed(
       path = `${CLOUD_STATE_COLLECTION}/${targetDocId}`;
     }
 
-    const snap = await getDoc(doc(db, CLOUD_STATE_COLLECTION, targetDocId));
+    const getDocWithOfflineRetry = async (docRef: ReturnType<typeof doc>) => {
+      const delays = [500, 1000];
+      for (let attempt = 0; attempt <= delays.length; attempt++) {
+        try {
+          return await getDoc(docRef);
+        } catch (err) {
+          if (!isTransientOfflineFirestoreError(err)) {
+            throw err;
+          }
+          if (attempt < delays.length && (typeof navigator === 'undefined' || navigator.onLine)) {
+            await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+            continue;
+          }
+          try {
+            return await getDocFromCache(docRef);
+          } catch {
+            throw err;
+          }
+        }
+      }
+      return await getDoc(docRef);
+    };
+
+    const snap = await getDocWithOfflineRetry(doc(db, CLOUD_STATE_COLLECTION, targetDocId));
     if (snap.exists()) {
       const data = snap.data();
       if (data) {
@@ -797,6 +850,11 @@ export async function loadERPStateFromCloudDetailed(
     }
     return { status: 'missing', data: null, accessProfile };
   } catch (err) {
+    const offline = isTransientOfflineFirestoreError(err) || (typeof navigator !== 'undefined' && !navigator.onLine);
+    if (offline) {
+      console.warn(`Firestore offline while reading ${path}:`, err instanceof Error ? err.message : err);
+      return { status: 'error', data: null, isOffline: true };
+    }
     if (auth.currentUser) {
       handleFirestoreError(err, OperationType.GET, path);
     }
@@ -859,7 +917,9 @@ export function subscribeToERPStateCloud(
       }
     },
     (error) => {
-      if (auth.currentUser) {
+      if (isTransientOfflineFirestoreError(error)) {
+        console.warn(`Firestore listener offline on ${path}:`, error?.message || error);
+      } else if (auth.currentUser) {
         handleFirestoreError(error, OperationType.GET, path);
       }
       if (onError) onError(error);
@@ -883,18 +943,21 @@ export function sanitizeSaleForFirestore(
   fallbackLocationId = 'loc-1'
 ): Record<string, any> {
   const cleanItems = Array.isArray(s.items)
-    ? s.items.slice(0, 500).map((it) =>
-        stripUndefinedFields({
-          productId: sanitizeIdOrFallback(it.productId, 'prd-1'),
-          variationId: sanitizeOptId(it.variationId),
-          productName: String(it.productName || 'Article').slice(0, 250),
-          unitPrice: safeNonNegNum(it.unitPrice),
-          quantity: safeNonNegNum(it.quantity, 1),
-          taxAmount: safeNonNegNum(it.taxAmount),
-          discountAmount: safeNonNegNum(it.discountAmount),
-          subtotal: safeNonNegNum(it.subtotal),
-        })
-      )
+    ? s.items
+        .filter((it) => it && typeof it === 'object')
+        .slice(0, 500)
+        .map((it) =>
+          stripUndefinedFields({
+            productId: sanitizeIdOrFallback(it.productId, 'prd-1'),
+            variationId: sanitizeOptId(it.variationId),
+            productName: String(it.productName || 'Article').slice(0, 250),
+            unitPrice: safeNonNegNum(it.unitPrice),
+            quantity: safeNonNegNum(it.quantity, 1),
+            taxAmount: safeNonNegNum(it.taxAmount),
+            discountAmount: safeNonNegNum(it.discountAmount),
+            subtotal: safeNonNegNum(it.subtotal),
+          })
+        )
     : [];
 
   const status =
@@ -911,15 +974,18 @@ export function sanitizeSaleForFirestore(
     ? s.paymentMethod
     : 'cash';
 
+  const safeId = sanitizeIdOrFallback(s.id, `sal-${Date.now()}`);
+  const safeInvoiceNo = (String(s.invoiceNo || '').trim() || safeId).slice(0, 128);
+
   return stripUndefinedFields(
     pickAllowedFields(
       {
-        id: sanitizeIdOrFallback(s.id, `sal-${Date.now()}`),
+        id: safeId,
         businessId: sanitizeIdOrFallback(s.businessId, fallbackBusinessId),
-        locationId: sanitizeIdOrFallback(s.locationId, fallbackLocationId),
+        locationId: sanitizeLocationIdOrFallback(s.locationId, fallbackLocationId),
         customerId: sanitizeIdOrFallback(s.customerId, 'cnt-walkin'),
         userId: sanitizeOptId(s.userId),
-        invoiceNo: String(s.invoiceNo || s.id || 'FAC').slice(0, 128),
+        invoiceNo: safeInvoiceNo,
         saleDate: String(s.saleDate || new Date().toISOString().split('T')[0]).slice(0, 64),
         status,
         paymentStatus,
@@ -1119,7 +1185,9 @@ export function subscribeToSalesCloud(options: {
       options.onUpdate({ sales, removedIds, isInitial: wasInitial });
     },
     (error) => {
-      if (auth.currentUser) {
+      if (isTransientOfflineFirestoreError(error)) {
+        console.warn('Firestore /sales listener offline:', error?.message || error);
+      } else if (auth.currentUser) {
         handleFirestoreError(error, OperationType.LIST, 'sales');
       }
       options.onError?.(error);
@@ -1135,16 +1203,19 @@ export function sanitizePurchaseForFirestore(
   fallbackLocationId = 'loc-1'
 ): Record<string, any> {
   const cleanItems = Array.isArray(p.items)
-    ? p.items.slice(0, 500).map((it) =>
-        stripUndefinedFields({
-          productId: sanitizeIdOrFallback(it.productId, 'prd-1'),
-          variationId: sanitizeOptId(it.variationId),
-          productName: String(it.productName || 'Article').slice(0, 250),
-          unitPrice: safeNonNegNum(it.unitPrice),
-          quantity: safeNonNegNum(it.quantity, 1),
-          subtotal: safeNonNegNum(it.subtotal),
-        })
-      )
+    ? p.items
+        .filter((it) => it && typeof it === 'object')
+        .slice(0, 500)
+        .map((it) =>
+          stripUndefinedFields({
+            productId: sanitizeIdOrFallback(it.productId, 'prd-1'),
+            variationId: sanitizeOptId(it.variationId),
+            productName: String(it.productName || 'Article').slice(0, 250),
+            unitPrice: safeNonNegNum(it.unitPrice),
+            quantity: safeNonNegNum(it.quantity, 1),
+            subtotal: safeNonNegNum(it.subtotal),
+          })
+        )
     : [];
 
   const status =
@@ -1156,15 +1227,17 @@ export function sanitizePurchaseForFirestore(
       ? p.paymentStatus
       : 'paid';
   const defaultDate = new Date().toISOString().split('T')[0];
+  const safeId = sanitizeIdOrFallback(p.id, `pur-${Date.now()}`);
+  const safeReferenceNo = (String(p.referenceNo || '').trim() || safeId).slice(0, 128);
 
   return stripUndefinedFields(
     pickAllowedFields(
       {
-        id: sanitizeIdOrFallback(p.id, `pur-${Date.now()}`),
+        id: safeId,
         businessId: sanitizeIdOrFallback(p.businessId, fallbackBusinessId),
-        locationId: sanitizeIdOrFallback(p.locationId, fallbackLocationId),
+        locationId: sanitizeLocationIdOrFallback(p.locationId, fallbackLocationId),
         supplierId: sanitizeIdOrFallback(p.supplierId, 'cnt-2'),
-        referenceNo: String(p.referenceNo || p.id || 'ACH').slice(0, 128),
+        referenceNo: safeReferenceNo,
         purchaseDate: String(p.purchaseDate || defaultDate).slice(0, 64),
         paymentDueDate: String(p.paymentDueDate || p.purchaseDate || defaultDate).slice(0, 64),
         status,
@@ -1361,7 +1434,9 @@ export function subscribeToPurchasesCloud(options: {
       options.onUpdate({ purchases, removedIds, isInitial: wasInitial });
     },
     (error) => {
-      if (auth.currentUser) {
+      if (isTransientOfflineFirestoreError(error)) {
+        console.warn('Firestore /purchases listener offline:', error?.message || error);
+      } else if (auth.currentUser) {
         handleFirestoreError(error, OperationType.LIST, 'purchases');
       }
       options.onError?.(error);
@@ -1474,9 +1549,40 @@ export async function syncAllEntitiesToFirestore(
         try {
           await batch.commit();
         } catch (batchErr: any) {
-          handleFirestoreError(batchErr, OperationType.WRITE, collectionName);
-          const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
-          throw new Error(`${msg} (collection /${collectionName})`);
+          if (chunk.length > 1) {
+            let firstFailure: { id: string; err: any } | null = null;
+            for (const item of chunk) {
+              const cleanItem = stripUndefinedFields(item);
+              try {
+                await setDoc(doc(db, collectionName, item.id), cleanItem);
+              } catch (docErr: any) {
+                if (!firstFailure) {
+                  firstFailure = { id: item.id, err: docErr };
+                }
+                handleFirestoreError(docErr, OperationType.WRITE, `${collectionName}/${item.id}`);
+              }
+            }
+            if (firstFailure) {
+              const msg =
+                firstFailure.err instanceof Error
+                  ? firstFailure.err.message
+                  : String(firstFailure.err);
+              throw new Error(`${msg} (collection /${collectionName}, document /${firstFailure.id})`);
+            }
+          } else {
+            const targetId = chunk[0]?.id;
+            handleFirestoreError(
+              batchErr,
+              OperationType.WRITE,
+              targetId ? `${collectionName}/${targetId}` : collectionName
+            );
+            const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+            throw new Error(
+              targetId
+                ? `${msg} (collection /${collectionName}, document /${targetId})`
+                : `${msg} (collection /${collectionName})`
+            );
+          }
         }
       }
       totalSynced += validItems.length;
@@ -1528,7 +1634,16 @@ export async function syncAllEntitiesToFirestore(
     const defaultUnitId =
       state.units.find((u) => u.businessId === activeBizId)?.id || state.units[0]?.id || 'unit-1';
     const defaultLocId =
-      state.locations.find((l) => l.businessId === activeBizId)?.id || state.locations[0]?.id || 'loc-1';
+      (allowedLocIds
+        ? state.locations.find((l) => l.businessId === activeBizId && allowedLocIds.has(l.id))?.id
+        : undefined) ||
+      state.locations.find((l) => l.businessId === activeBizId)?.id ||
+      state.locations[0]?.id ||
+      'loc-1';
+    const defaultSupplierId =
+      state.contacts.find(
+        (c) => c.businessId === activeBizId && (c.type === 'supplier' || c.type === 'both')
+      )?.id || 'cnt-2';
 
     if (canSync(['manage_businesses'])) {
       const rawBusinesses = isRoot
@@ -1807,57 +1922,25 @@ export async function syncAllEntitiesToFirestore(
       const syncablePurchases = filterByTenant(state.purchases)
         .filter((p) => canSyncLoc(p.locationId))
         .map((p) =>
-          pickAllowedFields(
+          sanitizePurchaseForFirestore(
             {
               ...p,
-              businessId: sanitizeIdOrFallback(p.businessId, activeBizId),
-              locationId: sanitizeIdOrFallback(p.locationId, defaultLocId),
-              supplierId: sanitizeIdOrFallback(p.supplierId, 'cnt-2'),
-              referenceNo: String(p.referenceNo || p.id).slice(0, 128),
-              discountAmount: safeNonNegNum(p.discountAmount),
-              taxAmount: safeNonNegNum(p.taxAmount),
-              totalAmount: safeNonNegNum(p.totalAmount),
-              paidAmount: safeNonNegNum(p.paidAmount),
-              dueAmount: safeNonNegNum(p.dueAmount),
+              supplierId: p.supplierId || defaultSupplierId,
             },
-            [
-              'id', 'businessId', 'locationId', 'supplierId', 'referenceNo',
-              'purchaseDate', 'paymentDueDate', 'status', 'paymentStatus', 'items',
-              'discountAmount', 'taxAmount', 'totalAmount', 'paidAmount', 'dueAmount', 'notes',
-            ]
+            activeBizId,
+            defaultLocId
           )
         );
       await syncCollection('purchases', syncablePurchases, 'Achats & Commandes Fournisseurs', {
         locationScoped: true,
+        reconcileDeletes: isRoot || canSync(['manage_businesses', 'manage_settings']),
       });
     }
 
     if (canSync(['manage_sales'])) {
       const syncableSales = filterByTenant(state.sales)
         .filter((s) => canSyncLoc(s.locationId))
-        .map((s) =>
-          pickAllowedFields(
-            {
-              ...s,
-              businessId: sanitizeIdOrFallback(s.businessId, activeBizId),
-              locationId: sanitizeIdOrFallback(s.locationId, defaultLocId),
-              customerId: sanitizeIdOrFallback(s.customerId, 'cnt-walkin'),
-              userId: sanitizeOptId(s.userId),
-              invoiceNo: String(s.invoiceNo || s.id).slice(0, 128),
-              discountAmount: safeNonNegNum(s.discountAmount),
-              taxAmount: safeNonNegNum(s.taxAmount),
-              totalAmount: safeNonNegNum(s.totalAmount),
-              paidAmount: safeNonNegNum(s.paidAmount),
-              dueAmount: safeNonNegNum(s.dueAmount),
-            },
-            [
-              'id', 'businessId', 'locationId', 'customerId', 'userId', 'invoiceNo',
-              'saleDate', 'status', 'paymentStatus', 'paymentMethod', 'items',
-              'discountAmount', 'taxAmount', 'totalAmount', 'paidAmount', 'dueAmount',
-              'notes', 'isExpress',
-            ]
-          )
-        );
+        .map((s) => sanitizeSaleForFirestore(s, activeBizId, defaultLocId));
       await syncCollection('sales', syncableSales, 'Ventes & Factures POS', {
         locationScoped: true,
         reconcileDeletes: isRoot || canSync(['manage_businesses', 'manage_settings']),

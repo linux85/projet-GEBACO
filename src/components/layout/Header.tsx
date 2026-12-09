@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { NotificationsModal } from '../common/NotificationsModal';
 import { FirestoreDatabaseModal } from '../common/FirestoreDatabaseModal';
-import { isFirebaseAdminAccount } from '../../lib/firebase';
+import { isFirebaseAdminAccount, isCurrentFirebaseRootAdmin } from '../../lib/firebase';
 import gebacoLogo from '../../assets/images/logo_gebaco_1788877200494.jpg';
 
 interface HeaderProps {
@@ -373,16 +373,17 @@ export const Header: React.FC<HeaderProps> = ({
                     </div>
                     <div className="max-h-60 overflow-y-auto space-y-0.5">
                       {state.users
-                        .filter(
-                          (u) =>
-                            !u.businessId ||
-                            u.businessId === currentBusiness.id ||
-                            isFirebaseAdminAccount({
-                              uid: u.firebaseUid,
-                              email: u.email,
-                              userId: u.id,
-                            })
-                        )
+                        .filter((u) => {
+                          const isUserAdmin = isFirebaseAdminAccount({
+                            uid: u.firebaseUid,
+                            email: u.email,
+                            userId: u.id,
+                          });
+                          if (isUserAdmin) {
+                            return isCurrentFirebaseRootAdmin() || u.id === currentUser.id;
+                          }
+                          return !u.businessId || u.businessId === currentBusiness.id;
+                        })
                         .map((u) => {
                           const r = state.roles.find((role) => role.id === u.roleId);
                           const isUserAdmin = isFirebaseAdminAccount({

@@ -40,6 +40,8 @@ import {
   FIREBASE_ADMIN_UID,
   FIREBASE_ADMIN_EMAIL,
   isFirebaseAdminAccount,
+  isCurrentFirebaseRootAdmin,
+  isTransientOfflineFirestoreError,
 } from '../lib/firebase';
 import {
   checkServerSession,
@@ -963,17 +965,27 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setCloudSyncError(null);
           }
         } else {
-          // Read failed (network/permission): never overwrite Firestore with local state
+          // Read failed (offline or permission): never overwrite Firestore with local state
           if (!cancelled) {
-            setCloudSyncStatus('error');
-            setCloudSyncError("Impossible de lire les données cloud Firestore (vérifiez les permissions).");
+            if (cloudResult.isOffline || !navigator.onLine) {
+              setCloudSyncStatus('offline');
+              setCloudSyncError(null);
+            } else {
+              setCloudSyncStatus('error');
+              setCloudSyncError("Impossible de lire les données cloud Firestore (vérifiez les permissions).");
+            }
           }
         }
       } catch (err) {
-        console.error('Error initializing cloud sync with Firestore:', err);
         if (!cancelled) {
-          setCloudSyncStatus('error');
-          setCloudSyncError("Erreur de connexion avec Firebase Firestore.");
+          if (isTransientOfflineFirestoreError(err) || !navigator.onLine) {
+            setCloudSyncStatus('offline');
+            setCloudSyncError(null);
+          } else {
+            console.error('Error initializing cloud sync with Firestore:', err);
+            setCloudSyncStatus('error');
+            setCloudSyncError("Erreur de connexion avec Firebase Firestore.");
+          }
         }
       } finally {
         if (!cancelled) {
@@ -1028,7 +1040,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setCloudSyncError(null);
           }
         },
-        undefined,
+        (err) => {
+          if (cancelled) return;
+          if (isTransientOfflineFirestoreError(err) || !navigator.onLine) {
+            setCloudSyncStatus('offline');
+          } else {
+            setCloudSyncStatus('error');
+          }
+        },
         resolvedBizId
       );
       cloudSnapshotUnsubRef.current = unsubscribeSnapshot;
@@ -1553,6 +1572,17 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const setUserId = (id: string) => {
     if (!hasPermission('manage_users')) return;
+    const candidateUser = stateRef.current.users.find((u) => u.id === id);
+    if (
+      isFirebaseAdminAccount({
+        uid: candidateUser?.firebaseUid,
+        email: candidateUser?.email,
+        userId: id,
+      }) &&
+      !isCurrentFirebaseRootAdmin()
+    ) {
+      return;
+    }
     void (async () => {
       let res = await switchUserOnServer(id);
       if (!res.ok && res.status === 404) {
