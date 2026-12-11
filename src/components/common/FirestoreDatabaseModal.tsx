@@ -56,9 +56,11 @@ export const FirestoreDatabaseModal: React.FC<FirestoreDatabaseModalProps> = ({
     setIsLoadingStats(true);
     setErrorMessage(null);
     try {
-      const isOnline = await testConnection();
+      const [isOnline, data] = await Promise.all([
+        testConnection(),
+        getFirestoreCollectionsStats(state),
+      ]);
       setConnectionOk(isOnline);
-      const data = await getFirestoreCollectionsStats(state);
       setStats(data);
     } catch (err: any) {
       console.error('Failed to load stats:', err);

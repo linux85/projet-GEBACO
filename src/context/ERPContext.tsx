@@ -321,7 +321,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [firebaseAuthUid, setFirebaseAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const stateRef = useRef<ERPState>(state);
   stateRef.current = state;
-  const lastSavedSharedJsonRef = useRef<string>(JSON.stringify(extractSharedERPData(state)));
+  const lastSharedSliceRefs = useRef<ReturnType<typeof extractSharedERPData>>(extractSharedERPData(state));
+  const lastSavedSharedJsonRef = useRef<string>(JSON.stringify(lastSharedSliceRefs.current));
   const pendingCloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCloudSaveAttemptsRef = useRef<number>(0);
@@ -1338,7 +1339,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return false;
   };
 
-  const scheduleCloudSave = (delayMs = 500) => {
+  const scheduleCloudSave = (delayMs = 1200) => {
     if (pendingCloudSaveTimerRef.current) {
       clearTimeout(pendingCloudSaveTimerRef.current);
       pendingCloudSaveTimerRef.current = null;
@@ -1375,25 +1376,53 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     saveERPState(state);
 
-    const currentSharedJson = JSON.stringify(extractSharedERPData(state));
-    const sharedChanged = currentSharedJson !== lastSavedSharedJsonRef.current;
-    lastSavedSharedJsonRef.current = currentSharedJson;
+    const prevSlices = lastSharedSliceRefs.current;
+    const anySharedRefChanged =
+      state.businesses !== prevSlices.businesses ||
+      state.locations !== prevSlices.locations ||
+      state.roles !== prevSlices.roles ||
+      state.users !== prevSlices.users ||
+      state.categories !== prevSlices.categories ||
+      (state.subCategories || []) !== prevSlices.subCategories ||
+      state.brands !== prevSlices.brands ||
+      state.units !== prevSlices.units ||
+      state.variationTemplates !== prevSlices.variationTemplates ||
+      state.contacts !== prevSlices.contacts ||
+      state.products !== prevSlices.products ||
+      state.purchases !== prevSlices.purchases ||
+      state.sales !== prevSlices.sales ||
+      state.expenseCategories !== prevSlices.expenseCategories ||
+      state.expenses !== prevSlices.expenses ||
+      state.stockAdjustments !== prevSlices.stockAdjustments ||
+      (state.stockTransfers || []) !== prevSlices.stockTransfers ||
+      (state.stockInventories || []) !== prevSlices.stockInventories ||
+      (state.registerLogs || []) !== prevSlices.registerLogs ||
+      (state.barcodeSettings || []) !== prevSlices.barcodeSettings;
 
-    if (suppressedSharedJsonSetRef.current.has(currentSharedJson)) {
-      suppressedSharedJsonSetRef.current.delete(currentSharedJson);
-      if (
-        isInitialCloudLoadDone.current &&
-        state.isAuthenticated &&
-        auth.currentUser &&
-        navigator.onLine &&
-        (localMutationSeqRef.current > syncedMutationSeqRef.current ||
-          getSyncMetadata().hasPendingCloudSync) &&
-        !isCloudSaveInFlightRef.current &&
-        pendingCloudSaveTimerRef.current === null
-      ) {
-        scheduleCloudSave(500);
+    let sharedChanged = false;
+    if (anySharedRefChanged) {
+      const nextSlices = extractSharedERPData(state);
+      lastSharedSliceRefs.current = nextSlices;
+      const currentSharedJson = JSON.stringify(nextSlices);
+      sharedChanged = currentSharedJson !== lastSavedSharedJsonRef.current;
+      lastSavedSharedJsonRef.current = currentSharedJson;
+
+      if (suppressedSharedJsonSetRef.current.has(currentSharedJson)) {
+        suppressedSharedJsonSetRef.current.delete(currentSharedJson);
+        if (
+          isInitialCloudLoadDone.current &&
+          state.isAuthenticated &&
+          auth.currentUser &&
+          navigator.onLine &&
+          (localMutationSeqRef.current > syncedMutationSeqRef.current ||
+            getSyncMetadata().hasPendingCloudSync) &&
+          !isCloudSaveInFlightRef.current &&
+          pendingCloudSaveTimerRef.current === null
+        ) {
+          scheduleCloudSave(1200);
+        }
+        return;
       }
-      return;
     }
 
     if (sharedChanged && state.isAuthenticated) {
@@ -1428,7 +1457,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    scheduleCloudSave(500);
+    scheduleCloudSave(1200);
   }, [state]);
 
   useEffect(() => {
