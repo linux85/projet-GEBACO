@@ -43,6 +43,11 @@ import {
   isFirebaseAdminAccount,
   isCurrentFirebaseRootAdmin,
   isTransientOfflineFirestoreError,
+  isFirestoreQuotaCooldownActive,
+  clearFirestoreQuotaCooldown,
+  subscribeToFirestoreQuotaCooldown,
+  getFirestoreQuotaErrorMessage,
+  FIRESTORE_QUOTA_USER_MESSAGE,
 } from '../lib/firebase';
 import {
   checkServerSession,
@@ -958,30 +963,39 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               });
             }
 
-            const targetSeq = localMutationSeqRef.current;
-            const nowIso = new Date().toISOString();
-            const syncedMutationAt = syncMeta.lastLocalMutationAt || nowIso;
-            isCloudSaveInFlightRef.current = true;
-            recordOwnCloudWrite(nowIso);
-            let saved = false;
-            try {
-              saved = await saveERPStateToCloud(stateToUpload, nowIso, {
-                businessId: resolvedBizId,
-              });
-            } finally {
-              isCloudSaveInFlightRef.current = false;
-            }
-            if (!cancelled) {
-              if (saved) {
-                syncedMutationSeqRef.current = Math.max(syncedMutationSeqRef.current, targetSeq);
-                markCloudSyncCompleted(nowIso, syncedMutationAt);
-                retryCloudSaveAttemptsRef.current = 0;
-                setLastCloudSyncTime(new Date());
-                setCloudSyncStatus('synced');
-                setCloudSyncError(null);
-              } else {
+            if (isFirestoreQuotaCooldownActive()) {
+              if (!cancelled) {
                 setCloudSyncStatus('error');
-                setCloudSyncError("Échec de synchronisation vers Firebase Cloud.");
+                setCloudSyncError(FIRESTORE_QUOTA_USER_MESSAGE);
+              }
+            } else {
+              const targetSeq = localMutationSeqRef.current;
+              const nowIso = new Date().toISOString();
+              const syncedMutationAt = syncMeta.lastLocalMutationAt || nowIso;
+              isCloudSaveInFlightRef.current = true;
+              recordOwnCloudWrite(nowIso);
+              let saved = false;
+              try {
+                saved = await saveERPStateToCloud(stateToUpload, nowIso, {
+                  businessId: resolvedBizId,
+                });
+              } finally {
+                isCloudSaveInFlightRef.current = false;
+              }
+              if (!cancelled) {
+                if (saved) {
+                  syncedMutationSeqRef.current = Math.max(syncedMutationSeqRef.current, targetSeq);
+                  markCloudSyncCompleted(nowIso, syncedMutationAt);
+                  retryCloudSaveAttemptsRef.current = 0;
+                  setLastCloudSyncTime(new Date());
+                  setCloudSyncStatus('synced');
+                  setCloudSyncError(null);
+                } else {
+                  setCloudSyncStatus('error');
+                  setCloudSyncError(
+                    getFirestoreQuotaErrorMessage() || "Échec de synchronisation vers Firebase Cloud."
+                  );
+                }
               }
             }
           } else {
@@ -1003,30 +1017,39 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   activeAccessProfile.permissions.includes('manage_businesses'))
             );
           if (canBootstrapCloud) {
-            const targetSeq = localMutationSeqRef.current;
-            const nowIso = new Date().toISOString();
-            const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
-            isCloudSaveInFlightRef.current = true;
-            recordOwnCloudWrite(nowIso);
-            let saved = false;
-            try {
-              saved = await saveERPStateToCloud(stateRef.current, nowIso, {
-                businessId: resolvedBizId,
-              });
-            } finally {
-              isCloudSaveInFlightRef.current = false;
-            }
-            if (!cancelled) {
-              if (saved) {
-                syncedMutationSeqRef.current = Math.max(syncedMutationSeqRef.current, targetSeq);
-                markCloudSyncCompleted(nowIso, syncedMutationAt);
-                retryCloudSaveAttemptsRef.current = 0;
-                setLastCloudSyncTime(new Date());
-                setCloudSyncStatus('synced');
-                setCloudSyncError(null);
-              } else {
+            if (isFirestoreQuotaCooldownActive()) {
+              if (!cancelled) {
                 setCloudSyncStatus('error');
-                setCloudSyncError("Échec de synchronisation vers Firebase Cloud.");
+                setCloudSyncError(FIRESTORE_QUOTA_USER_MESSAGE);
+              }
+            } else {
+              const targetSeq = localMutationSeqRef.current;
+              const nowIso = new Date().toISOString();
+              const syncedMutationAt = getSyncMetadata().lastLocalMutationAt || nowIso;
+              isCloudSaveInFlightRef.current = true;
+              recordOwnCloudWrite(nowIso);
+              let saved = false;
+              try {
+                saved = await saveERPStateToCloud(stateRef.current, nowIso, {
+                  businessId: resolvedBizId,
+                });
+              } finally {
+                isCloudSaveInFlightRef.current = false;
+              }
+              if (!cancelled) {
+                if (saved) {
+                  syncedMutationSeqRef.current = Math.max(syncedMutationSeqRef.current, targetSeq);
+                  markCloudSyncCompleted(nowIso, syncedMutationAt);
+                  retryCloudSaveAttemptsRef.current = 0;
+                  setLastCloudSyncTime(new Date());
+                  setCloudSyncStatus('synced');
+                  setCloudSyncError(null);
+                } else {
+                  setCloudSyncStatus('error');
+                  setCloudSyncError(
+                    getFirestoreQuotaErrorMessage() || "Échec de synchronisation vers Firebase Cloud."
+                  );
+                }
               }
             }
           } else if (!cancelled) {
@@ -1064,7 +1087,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               getSyncMetadata().hasPendingCloudSync) &&
             stateRef.current.isAuthenticated &&
             auth.currentUser &&
-            navigator.onLine
+            navigator.onLine &&
+            !isFirestoreQuotaCooldownActive()
           ) {
             scheduleCloudSaveRef.current(50);
           }
@@ -1281,6 +1305,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCloudSyncStatus('offline');
       return false;
     }
+    if (isFirestoreQuotaCooldownActive()) {
+      setCloudSyncStatus('error');
+      setCloudSyncError(FIRESTORE_QUOTA_USER_MESSAGE);
+      return false;
+    }
 
     setCloudSyncStatus('syncing');
     const targetSeq = localMutationSeqRef.current;
@@ -1320,6 +1349,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     setCloudSyncStatus('error');
+    const quotaMsg = getFirestoreQuotaErrorMessage();
+    if (quotaMsg) {
+      setCloudSyncError(quotaMsg);
+      return false;
+    }
+
     setCloudSyncError(
       "Échec de synchronisation avec Firebase Cloud. Vérifiez votre connexion ou votre profil d'accès."
     );
@@ -1327,6 +1362,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       stateRef.current.isAuthenticated &&
       auth.currentUser &&
       navigator.onLine &&
+      !isFirestoreQuotaCooldownActive() &&
       retryCloudSaveAttemptsRef.current < 5
     ) {
       const delayMs = 4000 * Math.pow(2, retryCloudSaveAttemptsRef.current);
@@ -1339,7 +1375,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return false;
   };
 
-  const scheduleCloudSave = (delayMs = 1200) => {
+  const scheduleCloudSave = (delayMs = 3000) => {
+    if (isFirestoreQuotaCooldownActive()) {
+      setCloudSyncStatus('error');
+      setCloudSyncError(FIRESTORE_QUOTA_USER_MESSAGE);
+      return;
+    }
     if (pendingCloudSaveTimerRef.current) {
       clearTimeout(pendingCloudSaveTimerRef.current);
       pendingCloudSaveTimerRef.current = null;
@@ -1358,9 +1399,24 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const scheduleCloudSaveRef = useRef(scheduleCloudSave);
   scheduleCloudSaveRef.current = scheduleCloudSave;
 
-  // Clean up any pending cloud timers strictly on provider unmount
+  // Clean up any pending cloud timers on unmount & react immediately when Firestore quota circuit-breaker trips
   useEffect(() => {
+    const unsubscribeQuota = subscribeToFirestoreQuotaCooldown((active) => {
+      if (active) {
+        if (pendingCloudSaveTimerRef.current) {
+          clearTimeout(pendingCloudSaveTimerRef.current);
+          pendingCloudSaveTimerRef.current = null;
+        }
+        if (retryCloudSaveTimerRef.current) {
+          clearTimeout(retryCloudSaveTimerRef.current);
+          retryCloudSaveTimerRef.current = null;
+        }
+        setCloudSyncStatus('error');
+        setCloudSyncError(FIRESTORE_QUOTA_USER_MESSAGE);
+      }
+    });
     return () => {
+      unsubscribeQuota();
       if (pendingCloudSaveTimerRef.current) {
         clearTimeout(pendingCloudSaveTimerRef.current);
         pendingCloudSaveTimerRef.current = null;
@@ -1414,12 +1470,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           state.isAuthenticated &&
           auth.currentUser &&
           navigator.onLine &&
+          !isFirestoreQuotaCooldownActive() &&
           (localMutationSeqRef.current > syncedMutationSeqRef.current ||
             getSyncMetadata().hasPendingCloudSync) &&
           !isCloudSaveInFlightRef.current &&
           pendingCloudSaveTimerRef.current === null
         ) {
-          scheduleCloudSave(1200);
+          scheduleCloudSave(3000);
         }
         return;
       }
@@ -1457,12 +1514,19 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    scheduleCloudSave(1200);
+    if (isFirestoreQuotaCooldownActive()) {
+      setCloudSyncStatus('error');
+      setCloudSyncError(FIRESTORE_QUOTA_USER_MESSAGE);
+      return;
+    }
+
+    scheduleCloudSave(3000);
   }, [state]);
 
   useEffect(() => {
     const handleOnline = () => {
       setIsOffline(false);
+      if (isFirestoreQuotaCooldownActive()) return;
       const current = stateRef.current;
       if (
         !current.isAuthenticated ||
@@ -1489,6 +1553,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           current.isAuthenticated &&
           auth.currentUser &&
           navigator.onLine &&
+          !isFirestoreQuotaCooldownActive() &&
           (pendingCloudSaveTimerRef.current !== null ||
             localMutationSeqRef.current > syncedMutationSeqRef.current ||
             getSyncMetadata().hasPendingCloudSync)
@@ -1511,6 +1576,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Force manual cloud sync
   const forceCloudSync = async (): Promise<boolean> => {
+    await clearFirestoreQuotaCooldown();
     retryCloudSaveAttemptsRef.current = 0;
     return flushCloudSave();
   };
@@ -4343,7 +4409,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     });
     if (auth.currentUser && navigator.onLine) {
-      void saveSaleDocToFirestore(updatedSale, updatedSale.businessId, updatedSale.locationId);
+      void saveSaleDocToFirestore(updatedSale, updatedSale.businessId, updatedSale.locationId).then((res) => {
+        if (!res.ok && res.error) {
+          setCloudSyncStatus('error');
+          setCloudSyncError(res.error);
+        }
+      });
     }
   };
 
@@ -4473,7 +4544,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (changedSale) {
         cloudSalesByIdRef.current.set(changedSale.id, changedSale);
         if (auth.currentUser && navigator.onLine) {
-          void saveSaleDocToFirestore(changedSale, changedSale.businessId, changedSale.locationId);
+          void saveSaleDocToFirestore(changedSale, changedSale.businessId, changedSale.locationId).then((res) => {
+            if (!res.ok && res.error) {
+              setCloudSyncStatus('error');
+              setCloudSyncError(res.error);
+            }
+          });
         }
       }
 

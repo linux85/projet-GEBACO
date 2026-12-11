@@ -30,6 +30,7 @@ import {
   testConnection,
   isCurrentFirebaseRootAdmin,
   FIREBASE_ADMIN_EMAIL,
+  FIRESTORE_UPGRADE_CONSOLE_URL,
 } from '../../lib/firebase';
 import firebaseConfig from '../../../firebase-applet-config.json';
 
@@ -280,14 +281,26 @@ export const FirestoreDatabaseView: React.FC = () => {
       )}
 
       {errorMessage && (
-        <div className="bg-rose-950/80 border border-rose-600/50 p-4 rounded-2xl flex items-center justify-between text-rose-200">
-          <div className="flex items-center space-x-2.5 text-xs font-semibold">
-            <AlertCircle className="w-5 h-5 text-rose-400 shrink-0" />
-            <span>{errorMessage}</span>
+        <div className="bg-rose-950/80 border border-rose-600/50 p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-rose-200">
+          <div className="flex items-start space-x-2.5 text-xs font-semibold">
+            <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div>{errorMessage}</div>
+              {errorMessage.toLowerCase().includes('quota') && (
+                <a
+                  href={FIRESTORE_UPGRADE_CONSOLE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-block text-amber-300 hover:text-amber-200 underline"
+                >
+                  Ouvrir la console Firebase Firestore (Facturation / Quotas)
+                </a>
+              )}
+            </div>
           </div>
           <button
             onClick={() => setErrorMessage(null)}
-            className="text-rose-400 hover:text-white text-xs underline"
+            className="text-rose-400 hover:text-white text-xs underline shrink-0 self-end sm:self-center"
           >
             Fermer
           </button>

@@ -1,4 +1,4 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeApp, getApps, getApp, onLog } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
@@ -14,16 +14,21 @@ import {
 import {
   getFirestore,
   initializeFirestore,
+  disableNetwork,
+  enableNetwork,
   Firestore,
   doc,
   getDoc,
   getDocFromCache,
   setDoc,
+  SetOptions,
+  DocumentReference,
   onSnapshot,
   getDocFromServer,
   collection,
   getDocs,
   writeBatch,
+  WriteBatch,
   query,
   where,
   limit,
@@ -124,6 +129,226 @@ export function isTransientOfflineFirestoreError(error: unknown): boolean {
     msg.includes('could not reach cloud firestore backend') ||
     msg.includes('network error')
   );
+}
+
+export const FIRESTORE_UPGRADE_CONSOLE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+
+export const FIRESTORE_QUOTA_USER_MESSAGE =
+  "Quota d'écriture quotidien Firestore atteint (limite gratuite dépassée). Vos modifications restent enregistrées localement ; la synchronisation cloud reprendra automatiquement après réinitialisation (minuit heure du Pacifique) ou activation de la facturation.";
+
+const QUOTA_COOLDOWN_MS = 60 * 60 * 1000;
+const QUOTA_COOLDOWN_STORAGE_KEY = 'erp_firestore_quota_cooldown_until_v1';
+
+function readPersistedQuotaCooldownUntil(): number {
+  try {
+    const raw = localStorage.getItem(QUOTA_COOLDOWN_STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writePersistedQuotaCooldownUntil(until: number): void {
+  try {
+    if (until > Date.now()) {
+      localStorage.setItem(QUOTA_COOLDOWN_STORAGE_KEY, String(until));
+    } else {
+      localStorage.removeItem(QUOTA_COOLDOWN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+let quotaExceededCooldownUntil = readPersistedQuotaCooldownUntil();
+let isFirestoreNetworkDisabledForQuota = false;
+const quotaAbortWaiters = new Set<(err: Error) => void>();
+const quotaCooldownListeners = new Set<(active: boolean) => void>();
+
+export function createFirestoreQuotaExceededError(): Error & { code: string } {
+  const err = new Error(FIRESTORE_QUOTA_USER_MESSAGE) as Error & { code: string };
+  err.code = 'resource-exhausted';
+  return err;
+}
+
+export function isQuotaExceededFirestoreError(error: unknown): boolean {
+  const code = typeof (error as any)?.code === 'string' ? (error as any).code : '';
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('free daily write units') ||
+    msg.includes('free daily read units')
+  );
+}
+
+export function isFirestoreQuotaCooldownActive(): boolean {
+  const now = Date.now();
+  if (now < quotaExceededCooldownUntil) {
+    return true;
+  }
+  const persisted = readPersistedQuotaCooldownUntil();
+  if (persisted > quotaExceededCooldownUntil) {
+    quotaExceededCooldownUntil = persisted;
+  }
+  if (now < quotaExceededCooldownUntil) {
+    return true;
+  }
+  if (quotaExceededCooldownUntil > 0) {
+    quotaExceededCooldownUntil = 0;
+    writePersistedQuotaCooldownUntil(0);
+  }
+  return false;
+}
+
+export function subscribeToFirestoreQuotaCooldown(listener: (active: boolean) => void): () => void {
+  quotaCooldownListeners.add(listener);
+  return () => {
+    quotaCooldownListeners.delete(listener);
+  };
+}
+
+export function tripFirestoreQuotaCooldown(): void {
+  const wasActive = isFirestoreQuotaCooldownActive();
+  const nextUntil = Date.now() + QUOTA_COOLDOWN_MS;
+  quotaExceededCooldownUntil = nextUntil;
+  writePersistedQuotaCooldownUntil(nextUntil);
+
+  // Immediately stop Firestore's internal WriteStream 60s exponential backoff retry loop
+  if (!isFirestoreNetworkDisabledForQuota) {
+    isFirestoreNetworkDisabledForQuota = true;
+    void disableNetwork(db).catch(() => {});
+  }
+
+  // Unblock any pending write promises waiting on WriteStream
+  if (quotaAbortWaiters.size > 0) {
+    const quotaErr = createFirestoreQuotaExceededError();
+    const waiters = Array.from(quotaAbortWaiters);
+    quotaAbortWaiters.clear();
+    for (const rejectWaiter of waiters) {
+      try {
+        rejectWaiter(quotaErr);
+      } catch {
+        // Ignore waiter errors
+      }
+    }
+  }
+
+  if (!wasActive) {
+    for (const listener of quotaCooldownListeners) {
+      try {
+        listener(true);
+      } catch {
+        // Ignore listener errors
+      }
+    }
+  }
+}
+
+export async function clearFirestoreQuotaCooldown(): Promise<void> {
+  const wasActive = isFirestoreQuotaCooldownActive();
+  quotaExceededCooldownUntil = 0;
+  writePersistedQuotaCooldownUntil(0);
+  if (isFirestoreNetworkDisabledForQuota) {
+    isFirestoreNetworkDisabledForQuota = false;
+    await enableNetwork(db).catch(() => {});
+  }
+  if (wasActive) {
+    for (const listener of quotaCooldownListeners) {
+      try {
+        listener(false);
+      } catch {
+        // Ignore listener errors
+      }
+    }
+  }
+}
+
+export function getFirestoreQuotaErrorMessage(): string | null {
+  return isFirestoreQuotaCooldownActive() ? FIRESTORE_QUOTA_USER_MESSAGE : null;
+}
+
+async function ensureFirestoreNetworkReadyForWrite(): Promise<void> {
+  if (isFirestoreQuotaCooldownActive()) {
+    throw createFirestoreQuotaExceededError();
+  }
+  if (isFirestoreNetworkDisabledForQuota) {
+    isFirestoreNetworkDisabledForQuota = false;
+    await enableNetwork(db).catch(() => {});
+  }
+}
+
+async function runFirestoreWriteWithQuotaGuard<T>(writeOp: () => Promise<T>): Promise<T> {
+  await ensureFirestoreNetworkReadyForWrite();
+  let rejectAbort: ((err: Error) => void) | null = null;
+  const abortPromise = new Promise<never>((_, reject) => {
+    rejectAbort = reject;
+    quotaAbortWaiters.add(reject);
+  });
+  try {
+    return await Promise.race([writeOp(), abortPromise]);
+  } catch (err) {
+    if (isQuotaExceededFirestoreError(err)) {
+      tripFirestoreQuotaCooldown();
+    }
+    throw err;
+  } finally {
+    if (rejectAbort) {
+      quotaAbortWaiters.delete(rejectAbort);
+    }
+  }
+}
+
+function setDocWithQuotaGuard(
+  ref: DocumentReference<any, any>,
+  data: Record<string, any>,
+  options?: SetOptions
+): Promise<void> {
+  return runFirestoreWriteWithQuotaGuard(() =>
+    options ? setDoc(ref, data, options) : setDoc(ref, data)
+  );
+}
+
+function commitBatchWithQuotaGuard(batch: WriteBatch): Promise<void> {
+  return runFirestoreWriteWithQuotaGuard(() => batch.commit());
+}
+
+// Intercept @firebase/firestore internal WriteStream resource-exhausted errors immediately
+// because Firestore JS SDK retries RESOURCE_EXHAUSTED on WriteStream forever instead of rejecting promises.
+onLog(
+  ({ level, message, type }) => {
+    if (level !== 'error') return;
+    const normalizedType = (type || '').toLowerCase();
+    const normalizedMsg = (message || '').toLowerCase();
+    if (
+      normalizedType.includes('firestore') &&
+      (normalizedMsg.includes('resource-exhausted') ||
+        normalizedMsg.includes('quota limit exceeded') ||
+        normalizedMsg.includes('quota exceeded') ||
+        normalizedMsg.includes('free daily write units') ||
+        normalizedMsg.includes('free daily read units'))
+    ) {
+      tripFirestoreQuotaCooldown();
+    }
+  },
+  { level: 'error' }
+);
+
+function stableStringify(val: unknown): string {
+  if (val === null || val === undefined) return 'null';
+  if (typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) {
+    return `[${val.map((item) => stableStringify(item)).join(',')}]`;
+  }
+  const obj = val as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(',')}}`;
 }
 
 // Universal Firestore error handler
@@ -388,6 +613,12 @@ function buildUserAccessDirectoryDigest(usersToSync: any[], roles: any[]): strin
     .join(';');
 }
 
+function buildSingleUserAccessDigest(u: any, permissions: string[]): string {
+  const locs = Array.isArray(u.locationIds) ? [...u.locationIds].sort().join(',') : '';
+  const perms = [...permissions].sort().join(',');
+  return `${u.firebaseUid}|${u.id}|${u.businessId || 'biz-1'}|${u.email || ''}|${u.roleId}|${perms}|${locs}|${u.isActive !== false ? '1' : '0'}`;
+}
+
 /**
  * Synchronize /user_access/{firebaseUid} directory entries so Firestore rules can enforce
  * server-side businessId, locationIds, and RBAC permissions for all Firebase users.
@@ -398,6 +629,7 @@ export async function syncUserAccessDirectory(
   options?: { force?: boolean }
 ): Promise<void> {
   if (!auth.currentUser) return;
+  if (!options?.force && isFirestoreQuotaCooldownActive()) return;
   const currentUid = auth.currentUser.uid;
   const isRoot = isCurrentFirebaseRootAdmin();
 
@@ -417,15 +649,35 @@ export async function syncUserAccessDirectory(
     return;
   }
 
+  const rolePermMap = new Map<string, string[]>();
+  for (const r of shared.roles || []) {
+    if (r?.id) {
+      rolePermMap.set(r.id, Array.isArray(r.permissions) ? r.permissions : []);
+    }
+  }
+
+  // Write only the specific user_access documents whose profile actually changed
+  const changedUsers = options?.force
+    ? usersToSync
+    : usersToSync.filter((u) => {
+        const perms = rolePermMap.get(u.roleId) || [];
+        const docDigest = buildSingleUserAccessDigest(u, perms);
+        return lastSyncedUserAccessDocDigestByUid.get(`${currentUid}:${u.firebaseUid}`) !== docDigest;
+      });
+
+  if (changedUsers.length === 0) {
+    lastSyncedUserAccessDigestByKey.set(digestKey, digest);
+    return;
+  }
+
   const nowIso = new Date().toISOString();
   const batchSize = 400;
   const batchCommits: Promise<void>[] = [];
-  for (let i = 0; i < usersToSync.length; i += batchSize) {
+  for (let i = 0; i < changedUsers.length; i += batchSize) {
     const batch = writeBatch(db);
-    const chunk = usersToSync.slice(i, i + batchSize);
+    const chunk = changedUsers.slice(i, i + batchSize);
     for (const u of chunk) {
-      const role = (shared.roles || []).find((r) => r.id === u.roleId);
-      const permissions = Array.isArray(role?.permissions) ? role!.permissions : [];
+      const permissions = rolePermMap.get(u.roleId) || [];
       const accessDoc: CloudUserAccessProfile = {
         uid: u.firebaseUid!,
         userId: u.id,
@@ -439,9 +691,23 @@ export async function syncUserAccessDirectory(
       };
       batch.set(doc(db, USER_ACCESS_COLLECTION, u.firebaseUid!), accessDoc, { merge: true });
     }
-    batchCommits.push(batch.commit());
+    batchCommits.push(commitBatchWithQuotaGuard(batch));
   }
-  await Promise.all(batchCommits);
+  try {
+    await Promise.all(batchCommits);
+  } catch (err) {
+    if (isQuotaExceededFirestoreError(err)) {
+      tripFirestoreQuotaCooldown();
+    }
+    throw err;
+  }
+  for (const u of changedUsers) {
+    const perms = rolePermMap.get(u.roleId) || [];
+    lastSyncedUserAccessDocDigestByUid.set(
+      `${currentUid}:${u.firebaseUid}`,
+      buildSingleUserAccessDigest(u, perms)
+    );
+  }
   lastSyncedUserAccessDigestByKey.set(digestKey, digest);
 }
 
@@ -524,6 +790,16 @@ async function runWithConcurrency<T>(
 }
 
 const knownChunkCountByDocId = new Map<string, number>();
+const lastWrittenChunkDataByKey = new Map<string, string>();
+
+function clearChunkDataCacheForDoc(targetDocId: string): void {
+  const prefix = `${targetDocId}:chunk_`;
+  for (const key of lastWrittenChunkDataByKey.keys()) {
+    if (key.startsWith(prefix)) {
+      lastWrittenChunkDataByKey.delete(key);
+    }
+  }
+}
 
 async function writeERPStatePayloadDoc(
   targetDocId: string,
@@ -535,7 +811,7 @@ async function writeERPStatePayloadDoc(
   const prevChunkCount = knownChunkCountByDocId.get(targetDocId);
 
   if (getUtf8ByteLength(payloadStr) <= INLINE_PAYLOAD_MAX_BYTES) {
-    await setDoc(
+    await setDocWithQuotaGuard(
       headerRef,
       {
         id: targetDocId,
@@ -547,15 +823,17 @@ async function writeERPStatePayloadDoc(
       { merge: true }
     );
     knownChunkCountByDocId.set(targetDocId, 0);
+    clearChunkDataCacheForDoc(targetDocId);
     // Clean up old chunks only if this document was previously chunked
     if (prevChunkCount && prevChunkCount > 0) {
       try {
         const existingChunksSnap = await getDocs(collection(db, CLOUD_STATE_COLLECTION, targetDocId, 'chunks'));
         const staleRefs = existingChunksSnap.docs.map((d) => d.ref);
         for (let i = 0; i < staleRefs.length; i += 400) {
+          if (isFirestoreQuotaCooldownActive()) break;
           const delBatch = writeBatch(db);
           staleRefs.slice(i, i + 400).forEach((ref) => delBatch.delete(ref));
-          await delBatch.commit();
+          await commitBatchWithQuotaGuard(delBatch);
         }
       } catch {
         // Non-fatal chunk cleanup failure
@@ -564,17 +842,23 @@ async function writeERPStatePayloadDoc(
     return;
   }
 
-  // Split large payloads (e.g., 10,000+ products) into UTF-8 byte-bounded subcollection chunks
+  // Split large payloads into UTF-8 byte-bounded subcollection chunks, writing ONLY chunks whose content changed
   const chunks = splitStringByUtf8Bytes(payloadStr, CHUNK_SIZE_BYTES);
+  const changedIndices: number[] = [];
+  for (let j = 0; j < chunks.length; j++) {
+    const chunkKey = `${targetDocId}:chunk_${j}`;
+    if (lastWrittenChunkDataByKey.get(chunkKey) !== chunks[j]) {
+      changedIndices.push(j);
+    }
+  }
 
-  // Write chunks in small batches (4 chunks ~2.4MB max per batch) with bounded concurrency
   const chunkBatchSize = 4;
   const chunkTasks: Array<() => Promise<void>> = [];
-  for (let i = 0; i < chunks.length; i += chunkBatchSize) {
-    const startIdx = i;
+  for (let i = 0; i < changedIndices.length; i += chunkBatchSize) {
+    const slice = changedIndices.slice(i, i + chunkBatchSize);
     chunkTasks.push(async () => {
       const batch = writeBatch(db);
-      for (let j = startIdx; j < Math.min(startIdx + chunkBatchSize, chunks.length); j++) {
+      for (const j of slice) {
         const chunkId = `chunk_${j}`;
         const chunkRef = doc(db, CLOUD_STATE_COLLECTION, targetDocId, 'chunks', chunkId);
         batch.set(chunkRef, {
@@ -586,12 +870,15 @@ async function writeERPStatePayloadDoc(
           updatedAt,
         });
       }
-      await batch.commit();
+      await commitBatchWithQuotaGuard(batch);
+      for (const j of slice) {
+        lastWrittenChunkDataByKey.set(`${targetDocId}:chunk_${j}`, chunks[j]);
+      }
     });
   }
   await runWithConcurrency(chunkTasks, 3);
 
-  await setDoc(
+  await setDocWithQuotaGuard(
     headerRef,
     {
       id: targetDocId,
@@ -608,17 +895,20 @@ async function writeERPStatePayloadDoc(
   if (prevChunkCount === undefined || prevChunkCount > chunks.length) {
     try {
       const existingChunksSnap = await getDocs(collection(db, CLOUD_STATE_COLLECTION, targetDocId, 'chunks'));
-      const staleRefs = existingChunksSnap.docs
-        .filter((d) => {
-          const idx = Number(d.data()?.index);
-          return Number.isFinite(idx) && idx >= chunks.length;
-        })
-        .map((d) => d.ref);
+      const staleDocs = existingChunksSnap.docs.filter((d) => {
+        const idx = Number(d.data()?.index);
+        return Number.isFinite(idx) && idx >= chunks.length;
+      });
+      const staleRefs = staleDocs.map((d) => d.ref);
       for (let i = 0; i < staleRefs.length; i += 400) {
+        if (isFirestoreQuotaCooldownActive()) break;
         const delBatch = writeBatch(db);
         staleRefs.slice(i, i + 400).forEach((ref) => delBatch.delete(ref));
-        await delBatch.commit();
+        await commitBatchWithQuotaGuard(delBatch);
       }
+      staleDocs.forEach((d) => {
+        lastWrittenChunkDataByKey.delete(`${targetDocId}:${d.id}`);
+      });
     } catch {
       // Non-fatal chunk cleanup failure
     }
@@ -638,6 +928,7 @@ async function readERPStatePayloadDoc(
       const dData = d.data();
       if (typeof dData?.index === 'number' && typeof dData?.data === 'string') {
         chunkMap.set(dData.index, dData.data);
+        lastWrittenChunkDataByKey.set(`${targetDocId}:chunk_${dData.index}`, dData.data);
       }
     });
     const orderedParts: string[] = [];
@@ -653,6 +944,7 @@ async function readERPStatePayloadDoc(
   }
 
   if (typeof docData.payload === 'string' && docData.payload.length > 0) {
+    clearChunkDataCacheForDoc(targetDocId);
     return JSON.parse(docData.payload) as ERPSharedData;
   }
 
@@ -663,7 +955,7 @@ export async function flushQueuedEntityDeletionsToFirestore(options?: {
   isRoot?: boolean;
   accessProfile?: CloudUserAccessProfile | null;
 }): Promise<void> {
-  if (!auth.currentUser) return;
+  if (!auth.currentUser || isFirestoreQuotaCooldownActive()) return;
   const queued = getQueuedCloudEntityDeletions();
   if (queued.length === 0) return;
 
@@ -724,27 +1016,50 @@ export async function flushQueuedEntityDeletionsToFirestore(options?: {
   const processed: QueuedEntityDeletion[] = [];
   const batchSize = 400;
   for (let i = 0; i < allowedEntries.length; i += batchSize) {
+    if (isFirestoreQuotaCooldownActive()) break;
     const chunk = allowedEntries.slice(i, i + batchSize);
     const batch = writeBatch(db);
     chunk.forEach((entry) => {
       batch.delete(doc(db, entry.collection, entry.id));
     });
     try {
-      await batch.commit();
+      await commitBatchWithQuotaGuard(batch);
       processed.push(...chunk);
-    } catch {
-      // Fallback per-document delete so one unauthorized/missing doc doesn't block valid deletes
+    } catch (batchErr) {
+      if (isQuotaExceededFirestoreError(batchErr)) {
+        tripFirestoreQuotaCooldown();
+        break;
+      }
+      if (isTransientOfflineFirestoreError(batchErr)) {
+        break;
+      }
+      // Fallback per-document delete only for permission/missing doc issues so one entry doesn't block valid deletes
+      let abortedByConnectivityOrQuota = false;
       for (const entry of chunk) {
+        if (isFirestoreQuotaCooldownActive()) {
+          abortedByConnectivityOrQuota = true;
+          break;
+        }
         try {
           const singleBatch = writeBatch(db);
           singleBatch.delete(doc(db, entry.collection, entry.id));
-          await singleBatch.commit();
+          await commitBatchWithQuotaGuard(singleBatch);
           processed.push(entry);
-        } catch {
-          // Drop non-deletable legacy/unowned entries or retry later
+        } catch (singleErr) {
+          if (isQuotaExceededFirestoreError(singleErr)) {
+            tripFirestoreQuotaCooldown();
+            abortedByConnectivityOrQuota = true;
+            break;
+          }
+          if (isTransientOfflineFirestoreError(singleErr)) {
+            abortedByConnectivityOrQuota = true;
+            break;
+          }
+          // Drop non-deletable legacy/unowned entries
           processed.push(entry);
         }
       }
+      if (abortedByConnectivityOrQuota) break;
     }
   }
 
@@ -759,13 +1074,18 @@ let lastSyncedUid: string | null = null;
 let lastSyncedMasterPayload: string | null = null;
 const lastSyncedTenantPayloadByBiz = new Map<string, string>();
 const lastSyncedUserAccessDigestByKey = new Map<string, string>();
+const lastSyncedUserAccessDocDigestByUid = new Map<string, string>();
+const lastSyncedCollectionDocJson = new Map<string, string>();
 
 export function resetCloudSyncWriteCaches(): void {
   lastSyncedUid = null;
   lastSyncedMasterPayload = null;
   lastSyncedTenantPayloadByBiz.clear();
   lastSyncedUserAccessDigestByKey.clear();
+  lastSyncedUserAccessDocDigestByUid.clear();
+  lastSyncedCollectionDocJson.clear();
   knownChunkCountByDocId.clear();
+  lastWrittenChunkDataByKey.clear();
   lastMirroredTenantUpdatedAtByBiz.clear();
   invalidateUserAccessProfileCache();
 }
@@ -776,6 +1096,9 @@ function ensureSyncCacheMatchesUid(uid: string | null): void {
     lastSyncedMasterPayload = null;
     lastSyncedTenantPayloadByBiz.clear();
     lastSyncedUserAccessDigestByKey.clear();
+    lastSyncedUserAccessDocDigestByUid.clear();
+    lastSyncedCollectionDocJson.clear();
+    lastWrittenChunkDataByKey.clear();
   }
 }
 
@@ -948,11 +1271,15 @@ async function saveERPStateToCloudInternal(
   state: ERPState | ERPSharedData,
   explicitUpdatedAt?: string,
   options?: { businessId?: string; force?: boolean }
-): Promise<{ ok: boolean; skippedDueToSize?: boolean; error?: string }> {
+): Promise<{ ok: boolean; skippedDueToSize?: boolean; quotaExceeded?: boolean; error?: string }> {
   let targetDocId = CLOUD_MASTER_DOC_ID;
   let path = `${CLOUD_STATE_COLLECTION}/${CLOUD_MASTER_DOC_ID}`;
 
   try {
+    if (!options?.force && isFirestoreQuotaCooldownActive()) {
+      return { ok: false, quotaExceeded: true, error: FIRESTORE_QUOTA_USER_MESSAGE };
+    }
+
     await auth.authStateReady().catch(() => {});
     if (!auth.currentUser) {
       return { ok: false, error: 'Authentification Firebase requise.' };
@@ -1001,11 +1328,15 @@ async function saveERPStateToCloudInternal(
         accessProfile.permissions.includes('manage_roles')
       ) {
         tasks.push(
-          syncUserAccessDirectory(sanitizedShared, targetDocId, { force: forceWrite }).catch(() => {})
+          syncUserAccessDirectory(sanitizedShared, targetDocId, { force: forceWrite }).catch((err) => {
+            if (isQuotaExceededFirestoreError(err)) throw err;
+          })
         );
       }
       tasks.push(
-        flushQueuedEntityDeletionsToFirestore({ isRoot: false, accessProfile }).catch(() => {})
+        flushQueuedEntityDeletionsToFirestore({ isRoot: false, accessProfile }).catch((err) => {
+          if (isQuotaExceededFirestoreError(err)) throw err;
+        })
       );
       await Promise.all(tasks);
       return { ok: true };
@@ -1084,22 +1415,33 @@ async function saveERPStateToCloudInternal(
             .then(() => {
               lastSyncedTenantPayloadByBiz.set(bizId, tenantPayload);
             })
-            .catch(() => {})
+            .catch((err) => {
+              if (isQuotaExceededFirestoreError(err)) throw err;
+            })
         );
       }
     }
 
-    // Only write user_access docs if users/roles access directory changed (or force)
+    // Only write changed user_access docs
     writeTasks.push(
-      syncUserAccessDirectory(sanitizedShared, undefined, { force: forceWrite }).catch(() => {})
+      syncUserAccessDirectory(sanitizedShared, undefined, { force: forceWrite }).catch((err) => {
+        if (isQuotaExceededFirestoreError(err)) throw err;
+      })
     );
     writeTasks.push(
-      flushQueuedEntityDeletionsToFirestore({ isRoot: true }).catch(() => {})
+      flushQueuedEntityDeletionsToFirestore({ isRoot: true }).catch((err) => {
+        if (isQuotaExceededFirestoreError(err)) throw err;
+      })
     );
 
     await Promise.all(writeTasks);
     return { ok: true };
   } catch (err: any) {
+    if (isQuotaExceededFirestoreError(err)) {
+      tripFirestoreQuotaCooldown();
+      console.warn(`Firestore write quota reached on ${path}; cloud sync paused locally.`);
+      return { ok: false, quotaExceeded: true, error: FIRESTORE_QUOTA_USER_MESSAGE };
+    }
     if ((err as any)?.code === 'permission-denied') {
       invalidateUserAccessProfileCache();
     }
@@ -1194,6 +1536,7 @@ export async function loadERPStateFromCloudDetailed(
         let parsed = await readERPStatePayloadDoc(targetDocId, data);
         if (parsed) {
           const masterUpdatedAt = typeof data.updatedAt === 'string' ? data.updatedAt : undefined;
+          let tenantReconciledChanged = false;
 
           // Root Admin: reconcile any newer records saved in isolated tenant docs (`erp_state/{bizId}`) in parallel
           if (isRoot && Array.isArray(parsed.businesses) && parsed.businesses.length > 0) {
@@ -1219,7 +1562,7 @@ export async function loadERPStateFromCloudDetailed(
                   if (masterMs && tenantMs && tenantMs <= masterMs) return null;
 
                   const tenantParsed = await readERPStatePayloadDoc(biz.id, tenantMeta);
-                  return tenantParsed ? { tenantParsed } : null;
+                  return tenantParsed ? { bizId: biz.id, tenantParsed } : null;
                 } catch {
                   return null;
                 }
@@ -1228,6 +1571,13 @@ export async function loadERPStateFromCloudDetailed(
 
             for (const tr of tenantResults) {
               if (!tr?.tenantParsed) continue;
+              // Seed tenant cache with exact payload loaded from Firestore for this tenant
+              const loadedTenantClean: ERPSharedData = {
+                ...tr.tenantParsed,
+                users: sanitizeUsersForCloud(tr.tenantParsed.users || []),
+              };
+              lastSyncedTenantPayloadByBiz.set(tr.bizId, JSON.stringify(loadedTenantClean));
+
               const reconciled = reconcileTenantCollectionsIntoMaster(parsed, tr.tenantParsed, {
                 blockedDeletions: queuedDeletions,
                 updateExistingCollections: new Set([
@@ -1239,8 +1589,31 @@ export async function loadERPStateFromCloudDetailed(
               });
               if (reconciled.changed) {
                 parsed = reconciled.next;
+                tenantReconciledChanged = true;
               }
             }
+          }
+
+          // Seed write-diff caches so untouched cloud docs aren't unnecessarily rewritten on first edit/sync
+          const loadedClean: ERPSharedData = {
+            ...parsed,
+            users: sanitizeUsersForCloud(parsed.users || []),
+          };
+          if (isRoot && !tenantReconciledChanged) {
+            lastSyncedMasterPayload = JSON.stringify(loadedClean);
+            for (const biz of loadedClean.businesses || []) {
+              if (biz?.id && !lastSyncedTenantPayloadByBiz.has(biz.id)) {
+                lastSyncedTenantPayloadByBiz.set(
+                  biz.id,
+                  JSON.stringify(extractTenantSharedData(loadedClean, biz.id))
+                );
+              }
+            }
+          } else if (!isRoot) {
+            lastSyncedTenantPayloadByBiz.set(
+              targetDocId,
+              JSON.stringify(extractTenantSharedData(loadedClean, targetDocId))
+            );
           }
 
           return {
@@ -1442,6 +1815,9 @@ export async function saveSaleDocToFirestore(
     return { ok: false, error: 'Identifiant de vente invalide.' };
   }
   try {
+    if (isFirestoreQuotaCooldownActive()) {
+      return { ok: false, error: FIRESTORE_QUOTA_USER_MESSAGE };
+    }
     await auth.authStateReady().catch(() => {});
     if (!auth.currentUser) {
       return { ok: false, error: 'Authentification Firebase requise.' };
@@ -1464,9 +1840,14 @@ export async function saveSaleDocToFirestore(
       effectiveBizId,
       fallbackLocationId || sale.locationId || 'loc-1'
     );
-    await setDoc(doc(db, 'sales', saleId), cleanSale);
+    await setDocWithQuotaGuard(doc(db, 'sales', saleId), cleanSale);
     return { ok: true };
   } catch (err: any) {
+    if (isQuotaExceededFirestoreError(err)) {
+      tripFirestoreQuotaCooldown();
+      console.warn(`Firestore write quota reached on sales/${saleId}; saved locally.`);
+      return { ok: false, error: FIRESTORE_QUOTA_USER_MESSAGE };
+    }
     if ((err as any)?.code === 'permission-denied') {
       invalidateUserAccessProfileCache();
     }
@@ -1488,6 +1869,9 @@ export async function saveMultipleSaleDocsToFirestore(
   const validSales = (sales || []).filter((s) => s?.id && VALID_ID_REGEX.test(s.id));
   if (validSales.length === 0) return { ok: true };
   try {
+    if (isFirestoreQuotaCooldownActive()) {
+      return { ok: false, error: FIRESTORE_QUOTA_USER_MESSAGE };
+    }
     await auth.authStateReady().catch(() => {});
     if (!auth.currentUser) {
       return { ok: false, error: 'Authentification Firebase requise.' };
@@ -1517,12 +1901,17 @@ export async function saveMultipleSaleDocsToFirestore(
           );
           batch.set(doc(db, 'sales', s.id), cleanSale);
         }
-        await batch.commit();
+        await commitBatchWithQuotaGuard(batch);
       });
     }
     await runWithConcurrency(batchTasks, 4);
     return { ok: true };
   } catch (err: any) {
+    if (isQuotaExceededFirestoreError(err)) {
+      tripFirestoreQuotaCooldown();
+      console.warn('Firestore write quota reached on /sales batch; saved locally.');
+      return { ok: false, error: FIRESTORE_QUOTA_USER_MESSAGE };
+    }
     if ((err as any)?.code === 'permission-denied') {
       invalidateUserAccessProfileCache();
     }
@@ -1701,6 +2090,9 @@ export async function savePurchaseDocToFirestore(
     return { ok: false, error: "Identifiant d'achat invalide." };
   }
   try {
+    if (isFirestoreQuotaCooldownActive()) {
+      return { ok: false, error: FIRESTORE_QUOTA_USER_MESSAGE };
+    }
     await auth.authStateReady().catch(() => {});
     if (!auth.currentUser) {
       return { ok: false, error: 'Authentification Firebase requise.' };
@@ -1723,9 +2115,14 @@ export async function savePurchaseDocToFirestore(
       effectiveBizId,
       fallbackLocationId || purchase.locationId || 'loc-1'
     );
-    await setDoc(doc(db, 'purchases', purchaseId), cleanPurchase);
+    await setDocWithQuotaGuard(doc(db, 'purchases', purchaseId), cleanPurchase);
     return { ok: true };
   } catch (err: any) {
+    if (isQuotaExceededFirestoreError(err)) {
+      tripFirestoreQuotaCooldown();
+      console.warn(`Firestore write quota reached on purchases/${purchaseId}; saved locally.`);
+      return { ok: false, error: FIRESTORE_QUOTA_USER_MESSAGE };
+    }
     if ((err as any)?.code === 'permission-denied') {
       invalidateUserAccessProfileCache();
     }
@@ -1747,6 +2144,9 @@ export async function saveMultiplePurchaseDocsToFirestore(
   const validPurchases = (purchases || []).filter((p) => p?.id && VALID_ID_REGEX.test(p.id));
   if (validPurchases.length === 0) return { ok: true };
   try {
+    if (isFirestoreQuotaCooldownActive()) {
+      return { ok: false, error: FIRESTORE_QUOTA_USER_MESSAGE };
+    }
     await auth.authStateReady().catch(() => {});
     if (!auth.currentUser) {
       return { ok: false, error: 'Authentification Firebase requise.' };
@@ -1776,12 +2176,17 @@ export async function saveMultiplePurchaseDocsToFirestore(
           );
           batch.set(doc(db, 'purchases', p.id), cleanPurchase);
         }
-        await batch.commit();
+        await commitBatchWithQuotaGuard(batch);
       });
     }
     await runWithConcurrency(batchTasks, 4);
     return { ok: true };
   } catch (err: any) {
+    if (isQuotaExceededFirestoreError(err)) {
+      tripFirestoreQuotaCooldown();
+      console.warn('Firestore write quota reached on /purchases batch; saved locally.');
+      return { ok: false, error: FIRESTORE_QUOTA_USER_MESSAGE };
+    }
     if ((err as any)?.code === 'permission-denied') {
       invalidateUserAccessProfileCache();
     }
@@ -1890,13 +2295,18 @@ export interface FirestoreEntityStats {
 export async function syncAllEntitiesToFirestore(
   state: ERPState,
   onProgress?: (msg: string) => void
-): Promise<{ success: boolean; syncedEntities: number; error?: string }> {
+): Promise<{ success: boolean; syncedEntities: number; quotaExceeded?: boolean; error?: string }> {
   try {
+    // Manual sync clears prior cooldown so user can retry after reset/upgrade, then re-trips immediately if still exhausted
+    await clearFirestoreQuotaCooldown();
+
     await auth.authStateReady().catch(() => {});
     if (!auth.currentUser) {
       throw new Error('Authentification Firebase requise pour synchroniser Firestore.');
     }
 
+    ensureSyncCacheMatchesUid(auth.currentUser.uid);
+    const currentUid = auth.currentUser.uid;
     const isRoot = isCurrentFirebaseRootAdmin();
 
     let accessProfile: CloudUserAccessProfile | null = null;
@@ -1951,6 +2361,8 @@ export async function syncAllEntitiesToFirestore(
         canDeleteDoc?: (docData: Record<string, any>) => boolean;
       }
     ) => {
+      if (isFirestoreQuotaCooldownActive()) return;
+
       const validItems = items.filter((item) => item && typeof item.id === 'string' && VALID_ID_REGEX.test(item.id));
       const validIdSet = new Set(validItems.map((it) => it.id));
 
@@ -1959,37 +2371,125 @@ export async function syncAllEntitiesToFirestore(
       }
 
       if (validItems.length > 0 && onProgress) {
-        onProgress(`Synchronisation de la collection ${label} (${validItems.length} éléments)...`);
+        onProgress(`Vérification de la collection ${label} (${validItems.length} éléments)...`);
       }
 
       const batchSize = 400;
+      const shouldReconcile = syncOpts?.reconcileDeletes !== false;
+      const existingJsonById = new Map<string, string>();
+      let staleIds: string[] = [];
 
-      // Prepare batch writes and optional delete-reconciliation scan concurrently
+      // Read existing docs first when reconciling deletes so we can skip rewriting identical cloud documents
+      if (shouldReconcile) {
+        try {
+          const colRef = collection(db, collectionName);
+          let existingSnap;
+          if (isRoot) {
+            existingSnap = await getDocs(colRef);
+          } else {
+            const tenantField = syncOpts?.tenantField || 'businessId';
+            const constraints: QueryConstraint[] = [where(tenantField, '==', activeBizId)];
+            if (syncOpts?.locationScoped && allowedLocIds && allowedLocIds.size > 0) {
+              const locList = Array.from(allowedLocIds).slice(0, 10);
+              const locField = collectionName === 'locations' ? 'id' : 'locationId';
+              constraints.push(
+                locList.length === 1 ? where(locField, '==', locList[0]) : where(locField, 'in', locList)
+              );
+            }
+            existingSnap = await getDocs(query(colRef, ...constraints));
+          }
+
+          for (const d of existingSnap.docs) {
+            const dData = d.data();
+            const docJson = stableStringify(stripUndefinedFields(dData));
+            existingJsonById.set(d.id, docJson);
+            lastSyncedCollectionDocJson.set(`${currentUid}:${collectionName}:${d.id}`, docJson);
+          }
+
+          staleIds = existingSnap.docs
+            .filter((d) => {
+              if (validIdSet.has(d.id)) return false;
+              if (syncOpts?.canDeleteDoc && !syncOpts.canDeleteDoc(d.data())) return false;
+              return true;
+            })
+            .map((d) => d.id);
+        } catch (readErr) {
+          if (isQuotaExceededFirestoreError(readErr)) {
+            tripFirestoreQuotaCooldown();
+            throw readErr;
+          }
+          console.warn(`Reconciliation scan warning on /${collectionName}:`, readErr);
+        }
+      }
+
+      if (isFirestoreQuotaCooldownActive()) return;
+
+      // Filter down to only new or modified documents to conserve Firestore write units
+      const itemsToWrite: Array<{ cleanItem: Record<string, any>; json: string; id: string }> = [];
+      for (const item of validItems) {
+        const cleanItem = stripUndefinedFields(item);
+        const cleanJson = stableStringify(cleanItem);
+        const cacheKey = `${currentUid}:${collectionName}:${item.id}`;
+        if (shouldReconcile) {
+          const cloudJson = existingJsonById.get(item.id);
+          if (cloudJson !== undefined && cloudJson === cleanJson) {
+            continue;
+          }
+        } else if (lastSyncedCollectionDocJson.get(cacheKey) === cleanJson) {
+          continue;
+        }
+        itemsToWrite.push({ cleanItem, json: cleanJson, id: item.id });
+      }
+
+      if (itemsToWrite.length > 0 && onProgress) {
+        onProgress(`Synchronisation de ${itemsToWrite.length} document(s) dans ${label}...`);
+      }
+
       const writePromise = (async () => {
         const batchTasks: Array<() => Promise<void>> = [];
-        for (let i = 0; i < validItems.length; i += batchSize) {
-          const chunk = validItems.slice(i, i + batchSize);
+        for (let i = 0; i < itemsToWrite.length; i += batchSize) {
+          const chunk = itemsToWrite.slice(i, i + batchSize);
           batchTasks.push(async () => {
+            if (isFirestoreQuotaCooldownActive()) return;
             const batch = writeBatch(db);
-            chunk.forEach((item) => {
-              const cleanItem = stripUndefinedFields(item);
-              const docRef = doc(db, collectionName, item.id);
-              batch.set(docRef, cleanItem);
+            chunk.forEach((entry) => {
+              batch.set(doc(db, collectionName, entry.id), entry.cleanItem);
             });
             try {
-              await batch.commit();
+              await commitBatchWithQuotaGuard(batch);
+              chunk.forEach((entry) => {
+                lastSyncedCollectionDocJson.set(
+                  `${currentUid}:${collectionName}:${entry.id}`,
+                  entry.json
+                );
+              });
             } catch (batchErr: any) {
+              if (isQuotaExceededFirestoreError(batchErr)) {
+                tripFirestoreQuotaCooldown();
+                console.warn(`Firestore write quota reached on /${collectionName}; paused.`);
+                throw batchErr;
+              }
+              if (isTransientOfflineFirestoreError(batchErr)) {
+                throw batchErr;
+              }
               if (chunk.length > 1) {
                 let firstFailure: { id: string; err: any } | null = null;
-                for (const item of chunk) {
-                  const cleanItem = stripUndefinedFields(item);
+                for (const entry of chunk) {
                   try {
-                    await setDoc(doc(db, collectionName, item.id), cleanItem);
+                    await setDocWithQuotaGuard(doc(db, collectionName, entry.id), entry.cleanItem);
+                    lastSyncedCollectionDocJson.set(
+                      `${currentUid}:${collectionName}:${entry.id}`,
+                      entry.json
+                    );
                   } catch (docErr: any) {
-                    if (!firstFailure) {
-                      firstFailure = { id: item.id, err: docErr };
+                    if (isQuotaExceededFirestoreError(docErr)) {
+                      tripFirestoreQuotaCooldown();
+                      throw docErr;
                     }
-                    handleFirestoreError(docErr, OperationType.WRITE, `${collectionName}/${item.id}`);
+                    if (!firstFailure) {
+                      firstFailure = { id: entry.id, err: docErr };
+                    }
+                    handleFirestoreError(docErr, OperationType.WRITE, `${collectionName}/${entry.id}`);
                   }
                 }
                 if (firstFailure) {
@@ -2019,60 +2519,38 @@ export async function syncAllEntitiesToFirestore(
         await runWithConcurrency(batchTasks, 4);
       })();
 
-      const reconcilePromise =
-        syncOpts?.reconcileDeletes !== false
-          ? (async () => {
-              try {
-                const colRef = collection(db, collectionName);
-                let existingSnap;
-                if (isRoot) {
-                  existingSnap = await getDocs(colRef);
-                } else {
-                  const tenantField = syncOpts?.tenantField || 'businessId';
-                  const constraints: QueryConstraint[] = [where(tenantField, '==', activeBizId)];
-                  if (syncOpts?.locationScoped && allowedLocIds && allowedLocIds.size > 0) {
-                    const locList = Array.from(allowedLocIds).slice(0, 10);
-                    const locField = collectionName === 'locations' ? 'id' : 'locationId';
-                    constraints.push(
-                      locList.length === 1 ? where(locField, '==', locList[0]) : where(locField, 'in', locList)
-                    );
-                  }
-                  existingSnap = await getDocs(query(colRef, ...constraints));
-                }
-
-                const staleIds = existingSnap.docs
-                  .filter((d) => {
-                    if (validIdSet.has(d.id)) return false;
-                    if (syncOpts?.canDeleteDoc && !syncOpts.canDeleteDoc(d.data())) return false;
-                    return true;
-                  })
-                  .map((d) => d.id);
-
-                if (staleIds.length > 0) {
-                  if (onProgress) {
-                    onProgress(`Suppression de ${staleIds.length} document(s) obsolète(s) dans ${label}...`);
-                  }
-                  const delTasks: Array<() => Promise<void>> = [];
-                  for (let i = 0; i < staleIds.length; i += batchSize) {
-                    const delSlice = staleIds.slice(i, i + batchSize);
-                    delTasks.push(async () => {
-                      const delBatch = writeBatch(db);
-                      delSlice.forEach((staleId) => {
-                        delBatch.delete(doc(db, collectionName, staleId));
-                      });
-                      await delBatch.commit();
-                    });
-                  }
-                  await runWithConcurrency(delTasks, 4);
-                }
-              } catch (delErr) {
-                console.warn(`Reconciliation delete warning on /${collectionName}:`, delErr);
+      const deletePromise = (async () => {
+        if (staleIds.length === 0 || isFirestoreQuotaCooldownActive()) return;
+        if (onProgress) {
+          onProgress(`Suppression de ${staleIds.length} document(s) obsolète(s) dans ${label}...`);
+        }
+        const delTasks: Array<() => Promise<void>> = [];
+        for (let i = 0; i < staleIds.length; i += batchSize) {
+          const delSlice = staleIds.slice(i, i + batchSize);
+          delTasks.push(async () => {
+            if (isFirestoreQuotaCooldownActive()) return;
+            const delBatch = writeBatch(db);
+            delSlice.forEach((staleId) => {
+              delBatch.delete(doc(db, collectionName, staleId));
+            });
+            try {
+              await commitBatchWithQuotaGuard(delBatch);
+              delSlice.forEach((staleId) => {
+                lastSyncedCollectionDocJson.delete(`${currentUid}:${collectionName}:${staleId}`);
+              });
+            } catch (delErr) {
+              if (isQuotaExceededFirestoreError(delErr)) {
+                tripFirestoreQuotaCooldown();
               }
-            })()
-          : Promise.resolve();
+              throw delErr;
+            }
+          });
+        }
+        await runWithConcurrency(delTasks, 4);
+      })();
 
-      await Promise.all([writePromise, reconcilePromise]);
-      totalSyncedRef.count += validItems.length;
+      await Promise.all([writePromise, deletePromise]);
+      totalSyncedRef.count += itemsToWrite.length;
     };
 
     const queueSyncCollection = (
@@ -2092,7 +2570,7 @@ export async function syncAllEntitiesToFirestore(
     if (onProgress) onProgress("Synchronisation de l'état ERP et des collections Firestore...");
     const masterSavePromise = saveERPStateToCloudInternal(state, undefined, {
       businessId: activeBizId,
-      force: true,
+      force: false,
     });
 
     const defaultUnitId =
@@ -2589,12 +3067,27 @@ export async function syncAllEntitiesToFirestore(
       runWithConcurrency(collectionTasks, 6),
     ]);
     if (!masterSaveRes.ok && !masterSaveRes.skippedDueToSize) {
-      throw new Error(masterSaveRes.error || "Échec de la synchronisation de l'état maître");
+      return {
+        success: false,
+        syncedEntities: totalSyncedRef.count,
+        quotaExceeded: masterSaveRes.quotaExceeded,
+        error: masterSaveRes.error || "Échec de la synchronisation de l'état maître",
+      };
     }
 
     if (onProgress) onProgress('Synchronisation complète réussie !');
     return { success: true, syncedEntities: totalSyncedRef.count };
   } catch (err: any) {
+    if (isQuotaExceededFirestoreError(err)) {
+      tripFirestoreQuotaCooldown();
+      console.warn('Firestore write quota reached during full entity sync; paused.');
+      return {
+        success: false,
+        syncedEntities: 0,
+        quotaExceeded: true,
+        error: FIRESTORE_QUOTA_USER_MESSAGE,
+      };
+    }
     handleFirestoreError(err, OperationType.WRITE, 'batch_sync');
     return { success: false, syncedEntities: 0, error: err.message || 'Erreur inconnue' };
   }
